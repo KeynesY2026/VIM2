@@ -8,7 +8,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Protocol
 
-from vim2.audio import AudioArtifact
+from vim2.audio import AudioArtifact, RecordingSealedError
 from vim2.diagnostics import write_failure_audio, write_failure_case
 from vim2.draft import GpuGenerationLimitError
 from vim2.models import ModelId
@@ -159,43 +159,67 @@ class VoiceSession:
             )
         self._machine.transition_to(AppState.RECORDING)
 
-    def seal(self) -> None:
-        if self.state not in {
-            AppState.RECORDING,
-            AppState.LIVE_TRANSCRIBING,
-        }:
+    def seal(self, *, manage_state: bool = True) -> None:
+        valid_states = (
+            {AppState.RECORDING, AppState.LIVE_TRANSCRIBING}
+            if manage_state
+            else {
+                AppState.RECORDING,
+                AppState.LIVE_TRANSCRIBING,
+                AppState.FINALIZING,
+            }
+        )
+        if self.state not in valid_states:
             raise RuntimeError("No recording is in progress")
         if self._capture_sealed:
             return
         try:
             self._recorder.seal()
         except (OSError, RuntimeError):
-            self._machine.transition_to(AppState.READY)
+            if manage_state and not self._shutting_down:
+                self._machine.transition_to(AppState.READY)
             raise
         self._capture_sealed = True
 
-    def stop(self) -> str:
-        if self.state is not AppState.RECORDING:
+    def stop(self, *, manage_state: bool = True) -> str:
+        valid_states = (
+            {AppState.RECORDING}
+            if manage_state
+            else {AppState.RECORDING, AppState.FINALIZING}
+        )
+        if self.state not in valid_states:
             raise RuntimeError("No recording is in progress")
         if not self._capture_sealed:
-            self.seal()
+            self.seal(manage_state=manage_state)
         try:
             artifact = self._recorder.stop()
         except (OSError, RuntimeError):
-            self._machine.transition_to(AppState.READY)
+            if manage_state and not self._shutting_down:
+                self._machine.transition_to(AppState.READY)
             raise
         self._capture_sealed = False
         self._pending_audio = artifact
         self._warnings = artifact.warnings
-        self._machine.transition_to(AppState.FINALIZING)
-        return self._recognize_pending(allow_tail=True)
+        if manage_state and not self._shutting_down:
+            self._machine.transition_to(AppState.FINALIZING)
+        return self._recognize_pending(
+            allow_tail=True, manage_state=manage_state
+        )
 
-    def retry(self) -> str:
-        if self.state is not AppState.RETRY_PENDING:
+    def retry(self, *, manage_state: bool = True) -> str:
+        valid_states = (
+            {AppState.RETRY_PENDING}
+            if manage_state
+            else {AppState.RETRY_PENDING, AppState.FINALIZING}
+        )
+        if self.state not in valid_states:
             raise RuntimeError("There is no failed recognition to retry")
-        self._machine.transition_to(AppState.FINALIZING)
+        if manage_state and not self._shutting_down:
+            self._machine.transition_to(AppState.FINALIZING)
         self._reset_live_draft()
-        return self._recognize_pending(allow_tail=False)
+        return self._recognize_pending(
+            allow_tail=False, manage_state=manage_state
+        )
 
     def export_failed_recording(
         self, destination: Path, *, audio_only: bool = False,
@@ -212,7 +236,12 @@ class VoiceSession:
             write_failure_case(destination, self._pending_audio, self._failure_details)
 
     def should_run_preview(self) -> bool:
-        if self.state is not AppState.RECORDING or self._model_id is None:
+        if (
+            self._shutting_down
+            or self._capture_sealed
+            or self.state is not AppState.RECORDING
+            or self._model_id is None
+        ):
             return False
         policy = self._draft_preview_policy
         if policy is None:
@@ -221,7 +250,10 @@ class VoiceSession:
         if snapshot_since is None:
             self._preview_policy_approved = False
             return True
-        delta = snapshot_since(policy.next_frame)
+        try:
+            delta = snapshot_since(policy.next_frame)
+        except RecordingSealedError:
+            return False
         try:
             should_run = policy.should_run(delta, monotonic())
         finally:
@@ -230,32 +262,50 @@ class VoiceSession:
         return should_run
 
     def preview(
-        self, *, cancel_event: threading.Event | None = None
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        manage_state: bool = True,
     ) -> str | None:
-        if self.state is not AppState.RECORDING or self._model_id is None:
-            raise RuntimeError("No recording is in progress")
-        if cancel_event is not None and cancel_event.is_set():
+        if (
+            self._shutting_down
+            or self._capture_sealed
+            or (cancel_event is not None and cancel_event.is_set())
+        ):
             self._preview_policy_approved = False
             raise TranscriptionCancelled()
+        valid_states = (
+            {AppState.RECORDING}
+            if manage_state
+            else {AppState.RECORDING, AppState.LIVE_TRANSCRIBING}
+        )
+        if self.state not in valid_states or self._model_id is None:
+            raise RuntimeError("No recording is in progress")
         policy = self._draft_preview_policy
         approved = self._preview_policy_approved
         self._preview_policy_approved = False
         if policy is not None and not approved:
             snapshot_since = getattr(self._recorder, "snapshot_since", None)
             if snapshot_since is not None:
-                delta = snapshot_since(policy.next_frame)
+                try:
+                    delta = snapshot_since(policy.next_frame)
+                except RecordingSealedError as exc:
+                    raise TranscriptionCancelled() from exc
                 try:
                     if not policy.should_run(delta, monotonic()):
                         return None
                 finally:
                     self._recorder.discard(delta)
                 approved = True
-        artifact = self._recorder.snapshot(
-            max_seconds=(
-                MAX_DRAFT_PREVIEW_SECONDS if self.uses_live_draft
-                else self._preview_window_seconds
+        try:
+            artifact = self._recorder.snapshot(
+                max_seconds=(
+                    MAX_DRAFT_PREVIEW_SECONDS if self.uses_live_draft
+                    else self._preview_window_seconds
+                )
             )
-        )
+        except RecordingSealedError as exc:
+            raise TranscriptionCancelled() from exc
         try:
             if (
                 policy is not None
@@ -263,7 +313,8 @@ class VoiceSession:
                 and not policy.should_run(artifact, monotonic())
             ):
                 return None
-            self._machine.transition_to(AppState.LIVE_TRANSCRIBING)
+            if manage_state:
+                self._machine.transition_to(AppState.LIVE_TRANSCRIBING)
             if self.uses_live_draft:
                 self._log_preview_window(artifact, self._model_id)
                 success = False
@@ -287,7 +338,8 @@ class VoiceSession:
         finally:
             self._recorder.discard(artifact)
             if (
-                not self._shutting_down
+                manage_state
+                and not self._shutting_down
                 and self.state is AppState.LIVE_TRANSCRIBING
             ):
                 self._machine.transition_to(AppState.RECORDING)
@@ -348,7 +400,9 @@ class VoiceSession:
             artifact.end_frame,
         )
 
-    def _recognize_pending(self, *, allow_tail: bool) -> str:
+    def _recognize_pending(
+        self, *, allow_tail: bool, manage_state: bool = True
+    ) -> str:
         if (
             self._pending_audio is None
             or self._model_id is None
@@ -379,10 +433,11 @@ class VoiceSession:
                 "recognizer": context,
                 "error": error_details,
             }
-            self._machine.transition_to(AppState.RETRY_PENDING)
+            if manage_state and not self._shutting_down:
+                self._machine.transition_to(AppState.RETRY_PENDING)
             raise FinalRecognitionError(str(exc)) from exc
 
-        return self._complete(text)
+        return self._complete(text, manage_state=manage_state)
 
     def _recognize_final(
         self,
@@ -426,13 +481,15 @@ class VoiceSession:
             if tail is not None:
                 self._recorder.discard(tail)
 
-    def _complete(self, text: str) -> str:
+    def _complete(self, text: str, *, manage_state: bool = True) -> str:
         if self._pending_audio is None or self._target_window is None:
             raise RuntimeError("Recognition session data is incomplete")
         artifact = self._pending_audio
         try:
+            if self._shutting_down:
+                return ""
             formatted_text = self._text_postprocessor.process(text)
-            if formatted_text:
+            if formatted_text and not self._shutting_down:
                 self._paster.paste(formatted_text, self._target_window)
             return formatted_text
         finally:
@@ -441,7 +498,8 @@ class VoiceSession:
             self._failure_details = None
             self._capture_sealed = False
             self._reset_live_draft()
-            self._machine.transition_to(AppState.READY)
+            if manage_state and not self._shutting_down:
+                self._machine.transition_to(AppState.READY)
 
     def cancel(self) -> None:
         self._preview_policy_approved = False
@@ -457,13 +515,21 @@ class VoiceSession:
         self._failure_details = None
         self._machine.transition_to(AppState.READY)
 
-    def shutdown(self) -> None:
+    def begin_shutdown(self) -> None:
         self._shutting_down = True
         self._preview_policy_approved = False
-        self._failure_details = None
         if self.state in {AppState.RECORDING, AppState.LIVE_TRANSCRIBING}:
             self._recorder.cancel()
             self._capture_sealed = False
+
+    def finish_shutdown(self) -> None:
+        self._shutting_down = True
+        self._preview_policy_approved = False
+        self._failure_details = None
         if self._pending_audio is not None:
             self._recorder.discard(self._pending_audio)
             self._pending_audio = None
+
+    def shutdown(self) -> None:
+        self.begin_shutdown()
+        self.finish_shutdown()

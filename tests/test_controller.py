@@ -806,3 +806,100 @@ def test_idle_draft_preview_ticks_skip_full_snapshot_worker_and_ui_churn(
     assert runner.tasks == []
     assert view.states == states_after_first
     recorder.cancel()
+
+
+def test_controller_keeps_all_state_machine_transitions_on_ui_thread(
+    tmp_path: Path,
+) -> None:
+    ui_thread_id = threading.get_ident()
+    transition_threads: list[int] = []
+
+    class RecordingStateMachine(StateMachine):
+        def transition_to(self, next_state: AppState) -> None:
+            transition_threads.append(threading.get_ident())
+            super().transition_to(next_state)
+
+    class ThreadedRunner:
+        def submit(self, work, on_success, on_error) -> None:
+            outcome: dict[str, object] = {}
+
+            def run() -> None:
+                try:
+                    outcome["result"] = work()
+                except Exception as exc:
+                    outcome["error"] = exc
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            thread.join(timeout=2.0)
+            assert not thread.is_alive()
+            if "error" in outcome:
+                on_error(outcome["error"])
+            else:
+                on_success(outcome["result"])
+
+    machine = RecordingStateMachine()
+    recognizer = FakeLifecycleRecognizer(
+        ["preview text", RuntimeError("decode failed"), "final text"]
+    )
+    recorder = FakeRecorder(tmp_path)
+    paster = FakePaster()
+    view = FakeView()
+    controller = AppController(
+        machine=machine,
+        settings=Settings(),
+        settings_repository=FakeSettingsRepository(),
+        recognizer=recognizer,
+        session=VoiceSession(machine, recorder, recognizer, paster),
+        view=view,
+        task_runner=ThreadedRunner(),
+        foreground_window=lambda: 321,
+    )
+
+    controller.start()
+    controller.toggle_recording()
+    controller.request_preview()
+    controller.toggle_recording()
+    assert controller.state is AppState.RETRY_PENDING
+    controller.retry()
+    assert controller.state is AppState.READY
+    assert paster.calls == [("final text", 321)]
+    assert transition_threads
+    assert set(transition_threads) == {ui_thread_id}
+
+
+def test_shutdown_during_finalizing_blocks_paste_and_late_callbacks(
+    tmp_path: Path,
+) -> None:
+    runner = DeferredRunner()
+    machine = StateMachine()
+    recognizer = FakeLifecycleRecognizer(["never paste"])
+    recorder = FakeRecorder(tmp_path)
+    paster = FakePaster()
+    view = FakeView()
+    controller = AppController(
+        machine=machine,
+        settings=Settings(),
+        settings_repository=FakeSettingsRepository(),
+        recognizer=recognizer,
+        session=VoiceSession(machine, recorder, recognizer, paster),
+        view=view,
+        task_runner=runner,
+        foreground_window=lambda: 321,
+    )
+    controller.start()
+    runner.complete_next()
+    controller.toggle_recording()
+    controller.toggle_recording()
+    assert controller.state is AppState.FINALIZING
+    assert len(runner.tasks) == 1
+
+    controller.begin_shutdown()
+    runner.complete_next()
+    controller.finish_shutdown()
+
+    assert paster.calls == []
+    assert recognizer.unloaded is True
+    assert controller.state is AppState.EXITING
+    assert view.errors == []
+    assert view.retry_errors == []

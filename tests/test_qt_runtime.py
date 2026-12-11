@@ -162,3 +162,62 @@ def test_hotword_editor_does_not_reload_after_unchanged_process_closes(
     editor.check_process()
 
     assert spy.count() == 0
+
+
+def test_cleanup_stops_hotkey_and_waits_for_workers_before_unloading_model() -> None:
+    events: list[str] = []
+
+    class Hotkey:
+        def stop(self) -> None:
+            events.append("hotkey.stop")
+
+    class Editor:
+        def stop(self) -> None:
+            events.append("hotword_editor.stop")
+
+    class Controller:
+        def begin_shutdown(self) -> None:
+            events.append("controller.begin_shutdown")
+
+        def finish_shutdown(self) -> None:
+            events.append("controller.finish_shutdown")
+
+    class Runner:
+        def wait_for_done(self) -> None:
+            events.append("runner.wait_for_done")
+
+    class Tray:
+        def hide(self) -> None:
+            events.append("tray.hide")
+
+    class View:
+        tray = Tray()
+
+    class Foreground:
+        def close(self) -> None:
+            events.append("foreground.close")
+
+    class Guard:
+        def close(self) -> None:
+            events.append("guard.close")
+
+    qt_runtime._cleanup_desktop_runtime(
+        hotkey=Hotkey(),
+        hotword_editor=Editor(),
+        controller=Controller(),
+        runner=Runner(),
+        view=View(),
+        foreground=Foreground(),
+        guard=Guard(),
+    )
+
+    assert events == [
+        "hotkey.stop",
+        "hotword_editor.stop",
+        "controller.begin_shutdown",
+        "runner.wait_for_done",
+        "controller.finish_shutdown",
+        "tray.hide",
+        "foreground.close",
+        "guard.close",
+    ]

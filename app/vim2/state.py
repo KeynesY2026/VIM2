@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+import threading
 
 
 class AppState(StrEnum):
@@ -77,11 +78,18 @@ _TRANSITIONS: dict[AppState, frozenset[AppState]] = {
 
 class StateMachine:
     def __init__(self) -> None:
-        self.current = AppState.STARTING
+        self._lock = threading.RLock()
+        self._current = AppState.STARTING
+
+    @property
+    def current(self) -> AppState:
+        with self._lock:
+            return self._current
 
     def transition_to(self, next_state: AppState) -> None:
-        if next_state not in _TRANSITIONS[self.current]:
-            raise ValueError(
-                f"Invalid state transition: {self.current.value} -> {next_state.value}"
-            )
-        self.current = next_state
+        with self._lock:
+            if next_state not in _TRANSITIONS[self._current]:
+                raise ValueError(
+                    f"Invalid state transition: {self._current.value} -> {next_state.value}"
+                )
+            self._current = next_state

@@ -1184,3 +1184,51 @@ def test_shutdown_during_live_preview_stops_capture_without_state_race(
 
     assert not recorder.started
     assert session.state is AppState.LIVE_TRANSCRIBING
+
+
+def test_preview_after_recorder_sealed_raises_transcription_cancelled() -> None:
+    from test_audio import FakeSoundDevice
+    from vim2.audio import AudioRecorder
+    from vim2.recognizer import TranscriptionCancelled
+
+    backend = FakeSoundDevice()
+    recorder = AudioRecorder(sounddevice=backend)
+    session = VoiceSession(
+        _ready_machine(), recorder, FakeRecognizer(["preview"]), FakePaster()
+    )
+    session.start(target_window=7, model_id=ModelId.FAST)
+    recorder.seal()
+
+    with pytest.raises(TranscriptionCancelled):
+        session.preview(manage_state=False)
+
+    recorder.cancel()
+
+
+def test_begin_shutdown_prevents_pasting_after_final_recognition(
+    tmp_path: Path,
+) -> None:
+    recorder = FakeRecorder(_artifact(tmp_path))
+    paster = FakePaster()
+
+    class ShutdownTriggeringRecognizer(FakeRecognizer):
+        def transcribe(self, artifact, model_id, *, cancel_event=None):
+            session.begin_shutdown()
+            return super().transcribe(artifact, model_id, cancel_event=cancel_event)
+
+    machine = _ready_machine()
+    session = VoiceSession(
+        machine,
+        recorder,
+        ShutdownTriggeringRecognizer(["should not paste"]),
+        paster,
+    )
+    session.start(target_window=7, model_id=ModelId.FAST)
+    machine.transition_to(AppState.FINALIZING)
+
+    result = session.stop(manage_state=False)
+
+    assert result == ""
+    assert paster.calls == []
+    assert len(recorder.discarded) == 1
+    assert machine.current is AppState.FINALIZING

@@ -11,6 +11,10 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
+class RecordingSealedError(RuntimeError):
+    """Raised when a live snapshot is requested after capture was sealed."""
+
+
 @dataclass(frozen=True, slots=True)
 class InputDevice:
     index: int
@@ -64,6 +68,7 @@ class AudioRecorder:
         self._status_errors: list[str] = []
         self._lock = threading.Lock()
         self._accepting_audio = False
+        self._sealing = False
         self._sealed = False
         self._default_input_id = default_input_id
         self._last_default_id = (
@@ -129,8 +134,16 @@ class AudioRecorder:
             )
         return matches[0]
 
+    def _is_recording_active(self) -> bool:
+        with self._lock:
+            return (
+                self._stream is not None
+                or self._sealing
+                or self._sealed
+            )
+
     def input_devices(self) -> tuple[InputDevice, ...]:
-        if self._stream is not None or self._sealed:
+        if self._is_recording_active():
             return self.input_devices_cached
         portaudio_error = getattr(self._sounddevice, "PortAudioError", RuntimeError)
         try:
@@ -148,7 +161,7 @@ class AudioRecorder:
             raise RuntimeError(f"Cannot enumerate microphones: {exc}") from exc
 
     def select_input(self, device: InputDevice | None) -> None:
-        if self._stream is not None or self._sealed:
+        if self._is_recording_active():
             raise RuntimeError("Cannot switch microphone during a recording")
         previous = self._selected_input
         portaudio_error = getattr(self._sounddevice, "PortAudioError", RuntimeError)
@@ -164,12 +177,13 @@ class AudioRecorder:
         self._current_input = current
 
     def start(self) -> None:
-        if self._stream is not None or self._sealed:
-            raise RuntimeError("A recording is already in progress")
-        self._chunks = []
-        self._captured_frames = 0
-        self._status_errors = []
-        self._accepting_audio = True
+        with self._lock:
+            if self._stream is not None or self._sealing or self._sealed:
+                raise RuntimeError("A recording is already in progress")
+            self._chunks = []
+            self._captured_frames = 0
+            self._status_errors = []
+            self._accepting_audio = True
         portaudio_error = getattr(
             self._sounddevice, "PortAudioError", RuntimeError
         )
@@ -189,7 +203,8 @@ class AudioRecorder:
                 self._sync_default_input()
                 stream = self._open_input()
             except (OSError, RuntimeError, portaudio_error) as exc:
-                self._accepting_audio = False
+                with self._lock:
+                    self._accepting_audio = False
                 self._current_input = None
                 description = (
                     "the current Windows default microphone"
@@ -204,7 +219,8 @@ class AudioRecorder:
                 raise RuntimeError(
                     f"Cannot open {description}: {exc}"
                 ) from exc
-        self._stream = stream
+        with self._lock:
+            self._stream = stream
 
     def _open_input(self):
         """Resolve the current selection against the latest device indices."""
@@ -266,24 +282,35 @@ class AudioRecorder:
             self._captured_frames += len(chunk)
 
     def seal(self) -> None:
-        if self._stream is None:
-            if self._sealed:
-                return
-            raise RuntimeError("No recording is in progress")
-        stream = self._stream
-        self._stream = None
         with self._lock:
+            if self._stream is None:
+                if self._sealed or self._sealing:
+                    return
+                raise RuntimeError("No recording is in progress")
+            stream = self._stream
+            self._stream = None
             self._accepting_audio = False
+            self._sealing = True
         try:
-            stream.stop()
-        finally:
-            stream.close()
-        self._sealed = True
+            try:
+                stream.stop()
+            finally:
+                stream.close()
+        except Exception:
+            with self._lock:
+                self._sealing = False
+            raise
+        with self._lock:
+            self._sealing = False
+            self._sealed = True
 
     def stop(self) -> AudioArtifact:
-        if self._stream is not None:
+        with self._lock:
+            has_stream = self._stream is not None
+            is_sealed = self._sealed
+        if has_stream:
             self.seal()
-        elif not self._sealed:
+        elif not is_sealed:
             raise RuntimeError("No recording is in progress")
 
         with self._lock:
@@ -302,6 +329,8 @@ class AudioRecorder:
             raise ValueError("max_seconds must be positive")
         with self._lock:
             if self._stream is None:
+                if self._sealed or self._sealing:
+                    raise RecordingSealedError("Recording is already sealed")
                 raise RuntimeError("No recording is in progress")
             end_frame = self._captured_frames
             if max_seconds is None:
@@ -326,6 +355,8 @@ class AudioRecorder:
             raise ValueError("start_frame must be non-negative")
         with self._lock:
             if self._stream is None:
+                if self._sealed or self._sealing:
+                    raise RecordingSealedError("Recording is already sealed")
                 raise RuntimeError("No recording is in progress")
             end_frame = self._captured_frames
             if end_frame <= start_frame:
@@ -384,16 +415,21 @@ class AudioRecorder:
     def cancel(self) -> None:
         with self._lock:
             self._accepting_audio = False
-        if self._stream is not None:
             stream = self._stream
             self._stream = None
-            stream.stop()
-            stream.close()
-        with self._lock:
-            self._chunks = []
-            self._captured_frames = 0
-            self._status_errors = []
-            self._sealed = False
+            self._sealing = False
+        try:
+            if stream is not None:
+                try:
+                    stream.stop()
+                finally:
+                    stream.close()
+        finally:
+            with self._lock:
+                self._chunks = []
+                self._captured_frames = 0
+                self._status_errors = []
+                self._sealed = False
 
     @staticmethod
     def discard(artifact: AudioArtifact) -> None:

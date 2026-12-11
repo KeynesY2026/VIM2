@@ -139,6 +139,11 @@ class HotwordEditorProcess(QObject):
             return
         self._finish_process()
 
+    def stop(self) -> None:
+        self._poll_timer.stop()
+        self._process = None
+        self._opened_modified_time_ns = None
+
     def _finish_process(self) -> None:
         self._process = None
         self._poll_timer.stop()
@@ -191,6 +196,26 @@ def _prepare_desktop_runtime(
     app.processEvents()
     recognizer.initialize_runtime(controller.selected_model)
     controller.start()
+
+
+def _cleanup_desktop_runtime(
+    *,
+    hotkey,
+    hotword_editor,
+    controller,
+    runner,
+    view,
+    foreground,
+    guard,
+) -> None:
+    hotkey.stop()
+    hotword_editor.stop()
+    controller.begin_shutdown()
+    runner.wait_for_done()
+    controller.finish_shutdown()
+    view.tray.hide()
+    foreground.close()
+    guard.close()
 
 
 def run_qt_application(paths: AppPaths, settings: Settings) -> int:
@@ -286,12 +311,15 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         if cleaned_up:
             return
         cleaned_up = True
-        controller.shutdown()
-        hotkey.stop()
-        runner.wait_for_done()
-        view.tray.hide()
-        foreground.close()
-        guard.close()
+        _cleanup_desktop_runtime(
+            hotkey=hotkey,
+            hotword_editor=hotword_editor,
+            controller=controller,
+            runner=runner,
+            view=view,
+            foreground=foreground,
+            guard=guard,
+        )
 
     app.aboutToQuit.connect(cleanup)
     _prepare_desktop_runtime(app, view, recognizer, controller)

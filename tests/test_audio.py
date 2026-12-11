@@ -658,3 +658,52 @@ def test_snapshot_since_returns_only_new_frames_and_empty_when_caught_up() -> No
     with pytest.raises(ValueError, match="start_frame"):
         recorder.snapshot_since(-1)
     recorder.cancel()
+
+
+def test_snapshot_and_snapshot_since_raise_sealed_error_after_seal() -> None:
+    from vim2.audio import RecordingSealedError
+
+    backend = FakeSoundDevice()
+    recorder = AudioRecorder(sounddevice=backend)
+    recorder.start()
+    recorder.seal()
+
+    with pytest.raises(RecordingSealedError):
+        recorder.snapshot()
+    with pytest.raises(RecordingSealedError):
+        recorder.snapshot_since(0)
+
+    recorder.cancel()
+
+
+def test_snapshot_during_in_progress_seal_raises_sealed_error_without_deadlock() -> None:
+    import threading
+    from vim2.audio import RecordingSealedError
+
+    backend = FakeSoundDevice()
+    recorder = AudioRecorder(sounddevice=backend)
+    recorder.start()
+    assert backend.stream is not None
+    entered_stop = threading.Event()
+    release_stop = threading.Event()
+
+    def blocking_stop() -> None:
+        entered_stop.set()
+        release_stop.wait(timeout=2.0)
+
+    backend.stream.stop = blocking_stop
+    seal_thread = threading.Thread(target=recorder.seal)
+    seal_thread.start()
+    assert entered_stop.wait(timeout=2.0)
+
+    try:
+        with pytest.raises(RecordingSealedError):
+            recorder.snapshot()
+        with pytest.raises(RecordingSealedError):
+            recorder.snapshot_since(0)
+    finally:
+        release_stop.set()
+        seal_thread.join(timeout=2.0)
+
+    assert not seal_thread.is_alive()
+    recorder.cancel()

@@ -102,6 +102,7 @@ class AppController:
         self._cancel_requested = False
         self._operation_busy = False
         self._hotword_reload_pending = False
+        self._shutting_down = False
         self._last_export_error: str | None = None
 
     @property
@@ -129,17 +130,21 @@ class AppController:
     def _on_model_loaded(self, result: object) -> None:
         del result
         self._operation_busy = False
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
         self._machine.transition_to(AppState.READY)
         self._render()
 
     def _on_startup_error(self, error: Exception) -> None:
         self._operation_busy = False
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
         self._machine.transition_to(AppState.ERROR)
         self._render()
         self._view.show_error(f"模型加载失败：{error}")
 
     def toggle_recording(self) -> None:
-        if self._operation_busy:
+        if self._shutting_down or self.state is AppState.EXITING or self._operation_busy:
             return
         if self._preview_busy:
             self._preview_pending = False
@@ -155,8 +160,6 @@ class AppController:
             self._start_recording()
         elif self.state is AppState.RECORDING:
             self._finalize()
-        elif self.state is AppState.LIVE_TRANSCRIBING:
-            self._stop_requested = True
 
     def _start_recording(self) -> None:
         self._preview_pending = False
@@ -181,6 +184,8 @@ class AppController:
         )
 
     def request_preview(self) -> None:
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
         if self._preview_busy:
             if not self._stop_requested and not self._cancel_requested:
                 self._preview_pending = True
@@ -204,11 +209,12 @@ class AppController:
         self._preview_busy = True
         cancel_event = threading.Event()
         self._preview_cancel_event = cancel_event
-        self._view.render_state(
-            AppState.LIVE_TRANSCRIBING, self.selected_model
-        )
+        self._machine.transition_to(AppState.LIVE_TRANSCRIBING)
+        self._render()
         self._runner.submit(
-            lambda: self._session.preview(cancel_event=cancel_event),
+            lambda: self._session.preview(
+                cancel_event=cancel_event, manage_state=False
+            ),
             self._on_preview,
             self._on_preview_error,
         )
@@ -216,6 +222,10 @@ class AppController:
     def _on_preview(self, result: object) -> None:
         self._preview_busy = False
         self._preview_cancel_event = None
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
+        if self.state is AppState.LIVE_TRANSCRIBING:
+            self._machine.transition_to(AppState.RECORDING)
         if result is not None:
             self._view.show_preview(str(result))
         self._after_preview()
@@ -223,6 +233,10 @@ class AppController:
     def _on_preview_error(self, error: Exception) -> None:
         self._preview_busy = False
         self._preview_cancel_event = None
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
+        if self.state is AppState.LIVE_TRANSCRIBING:
+            self._machine.transition_to(AppState.RECORDING)
         if not isinstance(error, TranscriptionCancelled):
             self._view.show_warning(
                 f"实时转写失败，将在下一次刷新时重试：{error}"
@@ -230,6 +244,8 @@ class AppController:
         self._after_preview()
 
     def _after_preview(self) -> None:
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
         if self._cancel_requested:
             self._cancel_requested = False
             self.cancel()
@@ -244,10 +260,11 @@ class AppController:
         self._preview_pending = False
         if not self._seal_recording():
             return
-        self._view.render_state(AppState.FINALIZING, self.selected_model)
+        self._machine.transition_to(AppState.FINALIZING)
+        self._render()
         self._operation_busy = True
         self._runner.submit(
-            self._session.stop,
+            lambda: self._session.stop(manage_state=False),
             self._on_finalized,
             self._on_final_error,
         )
@@ -266,6 +283,10 @@ class AppController:
     def _on_finalized(self, result: object) -> None:
         del result
         self._operation_busy = False
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
+        if self.state is AppState.FINALIZING:
+            self._machine.transition_to(AppState.READY)
         self._render()
         self._view.hide_overlay()
         if self._session.warnings:
@@ -276,6 +297,15 @@ class AppController:
 
     def _on_final_error(self, error: Exception) -> None:
         self._operation_busy = False
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
+        if self.state is AppState.FINALIZING:
+            next_state = (
+                AppState.RETRY_PENDING
+                if isinstance(error, FinalRecognitionError)
+                else AppState.READY
+            )
+            self._machine.transition_to(next_state)
         self._render()
         if isinstance(error, FinalRecognitionError):
             self._view.show_retry_error(str(error))
@@ -283,15 +313,14 @@ class AppController:
             self._view.show_error(str(error))
 
     def cancel(self) -> None:
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
         self._preview_pending = False
         if self._preview_busy:
             if self._preview_cancel_event is not None:
                 self._preview_cancel_event.set()
             self._cancel_requested = True
             self._stop_requested = False
-            return
-        if self.state is AppState.LIVE_TRANSCRIBING:
-            self._cancel_requested = True
             return
         if self.state not in {AppState.RECORDING, AppState.RETRY_PENDING}:
             return
@@ -301,12 +330,17 @@ class AppController:
         self._view.hide_overlay()
 
     def retry(self) -> None:
-        if self.state is not AppState.RETRY_PENDING or self._operation_busy:
+        if (
+            self._shutting_down
+            or self.state is not AppState.RETRY_PENDING
+            or self._operation_busy
+        ):
             return
-        self._view.render_state(AppState.FINALIZING, self.selected_model)
+        self._machine.transition_to(AppState.FINALIZING)
+        self._render()
         self._operation_busy = True
         self._runner.submit(
-            self._session.retry,
+            lambda: self._session.retry(manage_state=False),
             self._on_finalized,
             self._on_final_error,
         )
@@ -352,17 +386,24 @@ class AppController:
         return True
 
     def reload_hotwords(self) -> None:
-        if self.state is not AppState.READY or self._operation_busy:
+        if (
+            self._shutting_down
+            or self.state is not AppState.READY
+            or self._operation_busy
+        ):
             return
         self._submit_hotword_reload(automatic=False)
 
     def hotwords_file_changed(self) -> None:
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
         self._hotword_reload_pending = True
         self._reload_pending_hotwords()
 
     def _reload_pending_hotwords(self) -> None:
         if (
-            not self._hotword_reload_pending
+            self._shutting_down
+            or not self._hotword_reload_pending
             or self.state is not AppState.READY
             or self._operation_busy
         ):
@@ -386,6 +427,8 @@ class AppController:
         self, result: object, *, automatic: bool = False
     ) -> None:
         self._operation_busy = False
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
         if not isinstance(result, HotwordSnapshot):
             self._view.show_error("重新加载热词失败：返回了无效结果。")
             self._reload_pending_hotwords()
@@ -399,6 +442,8 @@ class AppController:
     ) -> None:
         del automatic
         self._operation_busy = False
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
         self._view.show_error(
             "重新加载热词失败，继续使用上次成功的词表："
             f"{error}"
@@ -415,7 +460,8 @@ class AppController:
 
     def switch_model(self, model_id: ModelId) -> None:
         if (
-            self.state is not AppState.READY
+            self._shutting_down
+            or self.state is not AppState.READY
             or model_id is self.selected_model
             or self._operation_busy
         ):
@@ -443,14 +489,18 @@ class AppController:
         self, model_id: ModelId, result: object
     ) -> None:
         del result
+        self._operation_busy = False
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
         self._settings = replace(self._settings, selected_model=model_id)
         self._settings_repository.save_selected_model(model_id)
-        self._operation_busy = False
         self._machine.transition_to(AppState.READY)
         self._render()
 
     def _on_model_switch_error(self, error: Exception) -> None:
         self._operation_busy = False
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
         next_state = (
             AppState.READY
             if self._recognizer.loaded_model is self.selected_model
@@ -460,16 +510,28 @@ class AppController:
         self._render()
         self._view.show_error(f"模型切换失败：{error}")
 
-    def shutdown(self) -> None:
+    def begin_shutdown(self) -> None:
+        self._shutting_down = True
         self._preview_pending = False
         self._hotword_reload_pending = False
+        self._stop_requested = False
+        self._cancel_requested = False
         if self._preview_cancel_event is not None:
             self._preview_cancel_event.set()
-        self._session.shutdown()
+        self._view.stop_recording_timers()
+        self._view.hide_overlay()
+        self._session.begin_shutdown()
+
+    def finish_shutdown(self) -> None:
+        self._shutting_down = True
+        self._session.finish_shutdown()
+        self._recognizer.unload()
         if self.state is not AppState.EXITING:
             self._machine.transition_to(AppState.EXITING)
-        self._view.stop_recording_timers()
-        self._recognizer.unload()
+
+    def shutdown(self) -> None:
+        self.begin_shutdown()
+        self.finish_shutdown()
 
     def _render(self) -> None:
         self._view.render_state(self.state, self.selected_model)
