@@ -6,6 +6,14 @@ from ctypes import wintypes
 from typing import Callable, Protocol
 
 from vim2.hotkey import VIM2_INPUT_MARKER
+from vim2.win32 import (
+    GuiThreadInfo as _GuiThreadInfo,
+    Input as _Input,
+    InputUnion as _InputUnion,
+    KeyboardInput as _KeyboardInput,
+    kernel32,
+    user32,
+)
 
 CF_UNICODETEXT = 13
 GHND = 0x0042
@@ -36,115 +44,10 @@ class WindowsApi(Protocol):
     def send_ctrl_v(self) -> bool: ...
 
 
-class _KeyboardInput(ctypes.Structure):
-    _fields_ = (
-        ("wVk", wintypes.WORD),
-        ("wScan", wintypes.WORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", wintypes.WPARAM),
-    )
-
-
-class _MouseInput(ctypes.Structure):
-    _fields_ = (
-        ("dx", wintypes.LONG),
-        ("dy", wintypes.LONG),
-        ("mouseData", wintypes.DWORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", wintypes.WPARAM),
-    )
-
-
-class _HardwareInput(ctypes.Structure):
-    _fields_ = (
-        ("uMsg", wintypes.DWORD),
-        ("wParamL", wintypes.WORD),
-        ("wParamH", wintypes.WORD),
-    )
-
-
-class _InputUnion(ctypes.Union):
-    _fields_ = (
-        ("mi", _MouseInput),
-        ("ki", _KeyboardInput),
-        ("hi", _HardwareInput),
-    )
-
-
-class _Input(ctypes.Structure):
-    _anonymous_ = ("value",)
-    _fields_ = (("type", wintypes.DWORD), ("value", _InputUnion))
-
-
-class _Rect(ctypes.Structure):
-    _fields_ = (
-        ("left", wintypes.LONG),
-        ("top", wintypes.LONG),
-        ("right", wintypes.LONG),
-        ("bottom", wintypes.LONG),
-    )
-
-
-class _GuiThreadInfo(ctypes.Structure):
-    _fields_ = (
-        ("cbSize", wintypes.DWORD),
-        ("flags", wintypes.DWORD),
-        ("hwndActive", wintypes.HWND),
-        ("hwndFocus", wintypes.HWND),
-        ("hwndCapture", wintypes.HWND),
-        ("hwndMenuOwner", wintypes.HWND),
-        ("hwndMoveSize", wintypes.HWND),
-        ("hwndCaret", wintypes.HWND),
-        ("rcCaret", _Rect),
-    )
-
-
 class NativeWindowsApi:
     def __init__(self) -> None:
-        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
-        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        self._kernel32.GlobalAlloc.argtypes = (wintypes.UINT, ctypes.c_size_t)
-        self._kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
-        self._kernel32.GlobalLock.argtypes = (wintypes.HGLOBAL,)
-        self._kernel32.GlobalLock.restype = wintypes.LPVOID
-        self._kernel32.GlobalUnlock.argtypes = (wintypes.HGLOBAL,)
-        self._kernel32.GlobalUnlock.restype = wintypes.BOOL
-        self._kernel32.GlobalFree.argtypes = (wintypes.HGLOBAL,)
-        self._kernel32.GlobalFree.restype = wintypes.HGLOBAL
-        self._user32.SetClipboardData.argtypes = (
-            wintypes.UINT,
-            wintypes.HANDLE,
-        )
-        self._user32.SetClipboardData.restype = wintypes.HANDLE
-        self._user32.GetForegroundWindow.restype = wintypes.HWND
-        self._user32.IsWindow.argtypes = (wintypes.HWND,)
-        self._user32.IsWindow.restype = wintypes.BOOL
-        self._user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
-        self._user32.SetForegroundWindow.restype = wintypes.BOOL
-        self._user32.GetWindowThreadProcessId.argtypes = (
-            wintypes.HWND,
-            ctypes.POINTER(wintypes.DWORD),
-        )
-        self._user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-        self._user32.AttachThreadInput.argtypes = (
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.BOOL,
-        )
-        self._user32.AttachThreadInput.restype = wintypes.BOOL
-        self._user32.GetGUIThreadInfo.argtypes = (
-            wintypes.DWORD,
-            ctypes.POINTER(_GuiThreadInfo),
-        )
-        self._user32.GetGUIThreadInfo.restype = wintypes.BOOL
-        self._user32.SendInput.argtypes = (
-            wintypes.UINT,
-            ctypes.POINTER(_Input),
-            ctypes.c_int,
-        )
-        self._user32.SendInput.restype = wintypes.UINT
+        self._user32 = user32()
+        self._kernel32 = kernel32()
 
     def set_clipboard_text(self, text: str) -> None:
         opened = False

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from ctypes import wintypes
 from typing import Callable
 
+from vim2.win32 import LOW_LEVEL_KEYBOARD_PROC, kernel32, user32
+
 VIM2_INPUT_MARKER = 0x56494D32
 _TOGGLE_DEBOUNCE_SECONDS = 0.25
 
@@ -269,8 +271,7 @@ class WindowsHotkeyListener:
     def stop(self) -> None:
         if self._thread_id is None:
             return
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        user32.PostThreadMessageW(self._thread_id, self._WM_QUIT, 0, 0)
+        user32().PostThreadMessageW(self._thread_id, self._WM_QUIT, 0, 0)
         if self._thread:
             self._thread.join(timeout=3)
         self._thread = None
@@ -280,28 +281,9 @@ class WindowsHotkeyListener:
         self._dispatcher.wait_until_released(timeout)
 
     def _message_loop(self) -> None:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetModuleHandleW.argtypes = (wintypes.LPCWSTR,)
-        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
-        self._thread_id = kernel32.GetCurrentThreadId()
-        hook_type = ctypes.WINFUNCTYPE(
-            wintypes.LPARAM, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
-        )
-        user32.SetWindowsHookExW.argtypes = (
-            ctypes.c_int,
-            hook_type,
-            wintypes.HINSTANCE,
-            wintypes.DWORD,
-        )
-        user32.SetWindowsHookExW.restype = wintypes.HHOOK
-        user32.CallNextHookEx.argtypes = (
-            wintypes.HHOOK,
-            ctypes.c_int,
-            wintypes.WPARAM,
-            wintypes.LPARAM,
-        )
-        user32.CallNextHookEx.restype = wintypes.LPARAM
+        user32_dll = user32()
+        kernel32_dll = kernel32()
+        self._thread_id = kernel32_dll.GetCurrentThreadId()
 
         def hook_callback(
             code: int, message: int, data_address: int
@@ -327,13 +309,13 @@ class WindowsHotkeyListener:
                         ),
                     ):
                         return 1
-            return user32.CallNextHookEx(None, code, message, data_address)
+            return user32_dll.CallNextHookEx(None, code, message, data_address)
 
-        self._callback = hook_type(hook_callback)
-        self._hook = user32.SetWindowsHookExW(
+        self._callback = LOW_LEVEL_KEYBOARD_PROC(hook_callback)
+        self._hook = user32_dll.SetWindowsHookExW(
             self._WH_KEYBOARD_LL,
             self._callback,
-            kernel32.GetModuleHandleW(None),
+            kernel32_dll.GetModuleHandleW(None),
             0,
         )
         if not self._hook:
@@ -345,9 +327,9 @@ class WindowsHotkeyListener:
             return
         self._ready.set()
         message = wintypes.MSG()
-        while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(message))
-            user32.DispatchMessageW(ctypes.byref(message))
-        user32.UnhookWindowsHookEx(self._hook)
+        while user32_dll.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+            user32_dll.TranslateMessage(ctypes.byref(message))
+            user32_dll.DispatchMessageW(ctypes.byref(message))
+        user32_dll.UnhookWindowsHookEx(self._hook)
         self._hook = None
         self._callback = None

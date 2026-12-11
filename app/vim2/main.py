@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import logging
 import sys
 from pathlib import Path
@@ -11,6 +10,7 @@ from vim2.config import SettingsRepository
 from vim2.diagnostics import configure_runtime_logging
 from vim2.paths import AppPaths
 from vim2.preflight import PreflightChecker
+from vim2.win32 import user32
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -45,9 +45,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _show_startup_message(message: str) -> None:
-    ctypes.WinDLL("user32", use_last_error=True).MessageBoxW(
-        None, message, "VIM2", 0x00000010
-    )
+    user32().MessageBoxW(None, message, "VIM2", 0x00000010)
 
 
 def _report_startup_error(message: str, *, windowed: bool) -> None:

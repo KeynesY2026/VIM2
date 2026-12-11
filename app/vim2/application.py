@@ -5,6 +5,7 @@ from typing import Protocol
 
 from vim2.config import Settings
 from vim2.paths import AppPaths
+from vim2.win32 import kernel32
 
 ERROR_ALREADY_EXISTS = 183
 MUTEX_NAME = r"Local\VIM2.SingleInstance"
@@ -22,14 +23,7 @@ class MutexApi(Protocol):
 
 class _NativeMutexApi:
     def __init__(self) -> None:
-        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        self._kernel32.CreateMutexW.argtypes = (
-            ctypes.c_void_p,
-            ctypes.c_bool,
-            ctypes.c_wchar_p,
-        )
-        self._kernel32.CreateMutexW.restype = ctypes.c_void_p
-        self._kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        self._kernel32 = kernel32()
 
     def CreateMutexW(
         self, security: object, initially_owned: bool, name: str

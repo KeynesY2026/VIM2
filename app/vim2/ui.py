@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import logging
 import math
 import time
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
 from vim2.audio import AudioRecorder, InputDevice
 from vim2.models import MODEL_SPECS, ModelId
 from vim2.state import AppState
+from vim2.win32 import user32
 
 STATUS_COLORS: dict[AppState, tuple[int, int, int]] = {
     AppState.STARTING: (150, 150, 150),
@@ -305,17 +307,9 @@ class VoiceOverlay(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         if hasattr(ctypes, "WinDLL"):
-            user32 = ctypes.WinDLL("user32", use_last_error=True)
-            get_window_long = user32.GetWindowLongPtrW
-            set_window_long = user32.SetWindowLongPtrW
-            get_window_long.argtypes = (ctypes.c_void_p, ctypes.c_int)
-            get_window_long.restype = ctypes.c_ssize_t
-            set_window_long.argtypes = (
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_ssize_t,
-            )
-            set_window_long.restype = ctypes.c_ssize_t
+            user32_dll = user32()
+            get_window_long = user32_dll.GetWindowLongPtrW
+            set_window_long = user32_dll.SetWindowLongPtrW
             handle = int(self.winId())
             extended_style = get_window_long(handle, -20)
             set_window_long(
@@ -327,19 +321,7 @@ class VoiceOverlay(QWidget):
     def _ensure_topmost(self) -> None:
         if not hasattr(ctypes, "WinDLL"):
             return
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        set_window_pos = user32.SetWindowPos
-        set_window_pos.argtypes = (
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_uint,
-        )
-        set_window_pos.restype = ctypes.c_bool
-        set_window_pos(
+        user32().SetWindowPos(
             int(self.winId()),
             ctypes.c_void_p(-1),
             0,
@@ -353,14 +335,7 @@ class VoiceOverlay(QWidget):
         app = QApplication.instance()
         if target_window and hasattr(ctypes, "WinDLL"):
             rect = wintypes_rect()
-            user32 = ctypes.WinDLL("user32", use_last_error=True)
-            get_window_rect = user32.GetWindowRect
-            get_window_rect.argtypes = (
-                ctypes.c_void_p,
-                ctypes.POINTER(_Rect),
-            )
-            get_window_rect.restype = ctypes.c_bool
-            if get_window_rect(target_window, ctypes.byref(rect)):
+            if user32().GetWindowRect(target_window, ctypes.byref(rect)):
                 point = QPoint(
                     (rect.left + rect.right) // 2,
                     (rect.top + rect.bottom) // 2,
@@ -384,13 +359,7 @@ class VoiceOverlay(QWidget):
         self._dot.set_pulse_opacity(max(0.3, min(1.0, opacity)))
 
 
-class _Rect(ctypes.Structure):
-    _fields_ = (
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    )
+_Rect = wintypes.RECT
 
 
 def wintypes_rect() -> _Rect:

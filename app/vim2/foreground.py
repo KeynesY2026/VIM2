@@ -7,6 +7,8 @@ import os
 from collections.abc import Callable
 from ctypes import wintypes
 
+from vim2.win32 import WIN_EVENT_PROC, kernel32, user32
+
 EVENT_SYSTEM_FOREGROUND = 0x0003
 WINEVENT_OUTOFCONTEXT = 0x0000
 OBJID_WINDOW = 0
@@ -64,24 +66,13 @@ class ForegroundWindowHistory:
 
 class ForegroundWindowTracker:
     def __init__(self, activate_window: Callable[[int], bool]) -> None:
-        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
-        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        self._configure_api()
+        self._user32 = user32()
+        self._kernel32 = kernel32()
         self._activate_window = activate_window
         self._history = ForegroundWindowHistory(
             process_id=os.getpid(), describe_window=self._describe_window
         )
-        callback_type = ctypes.WINFUNCTYPE(
-            None,
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.HWND,
-            wintypes.LONG,
-            wintypes.LONG,
-            wintypes.DWORD,
-            wintypes.DWORD,
-        )
-        self._callback = callback_type(self._on_foreground_changed)
+        self._callback = WIN_EVENT_PROC(self._on_foreground_changed)
         self._hook = self._user32.SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
@@ -167,55 +158,3 @@ class ForegroundWindowTracker:
 
     def _foreground_window(self) -> int:
         return int(self._user32.GetForegroundWindow() or 0)
-
-    def _configure_api(self) -> None:
-        self._user32.GetForegroundWindow.restype = wintypes.HWND
-        self._user32.IsWindow.argtypes = (wintypes.HWND,)
-        self._user32.IsWindow.restype = wintypes.BOOL
-        self._user32.GetWindowThreadProcessId.argtypes = (
-            wintypes.HWND,
-            ctypes.POINTER(wintypes.DWORD),
-        )
-        self._user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-        self._user32.GetClassNameW.argtypes = (
-            wintypes.HWND,
-            wintypes.LPWSTR,
-            ctypes.c_int,
-        )
-        self._user32.GetClassNameW.restype = ctypes.c_int
-        self._user32.SetWinEventHook.argtypes = (
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.HANDLE,
-            ctypes.WINFUNCTYPE(
-                None,
-                wintypes.HANDLE,
-                wintypes.DWORD,
-                wintypes.HWND,
-                wintypes.LONG,
-                wintypes.LONG,
-                wintypes.DWORD,
-                wintypes.DWORD,
-            ),
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.DWORD,
-        )
-        self._user32.SetWinEventHook.restype = wintypes.HANDLE
-        self._user32.UnhookWinEvent.argtypes = (wintypes.HANDLE,)
-        self._user32.UnhookWinEvent.restype = wintypes.BOOL
-        self._kernel32.OpenProcess.argtypes = (
-            wintypes.DWORD,
-            wintypes.BOOL,
-            wintypes.DWORD,
-        )
-        self._kernel32.OpenProcess.restype = wintypes.HANDLE
-        self._kernel32.QueryFullProcessImageNameW.argtypes = (
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.LPWSTR,
-            ctypes.POINTER(wintypes.DWORD),
-        )
-        self._kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-        self._kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-        self._kernel32.CloseHandle.restype = wintypes.BOOL

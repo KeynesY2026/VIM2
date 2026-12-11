@@ -38,6 +38,7 @@ from vim2.recognizer import QwenRecognizer
 from vim2.session import VoiceSession
 from vim2.state import AppState, StateMachine
 from vim2.ui import DesktopView
+from vim2.win32 import user32
 
 
 RESTART_EXIT_CODE = 75
@@ -168,8 +169,7 @@ class _HotkeyBridge(QObject):
 
 
 def _enable_per_monitor_dpi() -> None:
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    user32().SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 
 
 def _restart_process(paths: AppPaths) -> None:
