@@ -377,6 +377,72 @@ def test_hotword_recovery_cancellation_does_not_start_another_inference(
     assert model.model.generate == original_generate
 
 
+def test_draft_preview_hotword_echo_cancellation_skips_retry_and_preserves_draft(
+    tmp_path, monkeypatch,
+):
+    event = threading.Event()
+
+    class CancellingEchoDecoder(FakeDraftDecoder):
+        def generate(self):
+            event.set()
+            self.tokens = (1, 2, 151645)
+            return None
+
+    monkeypatch.setattr("vim2.draft.GpuDraftDecoder", CancellingEchoDecoder)
+    recognizer, loader, _ = _recognizer(tmp_path)
+    recognizer.load(ModelId.FAST)
+    recognizer._paths.hotwords_file.write_text("ADO\nKusto\nPR\nAI", encoding="utf-8")
+    recognizer.reload_hotwords()
+    recognizer._draft_tokens = (99, 151645)
+    model = loader.models[0]
+    model.text = "ADO, Kusto, PR, AI."
+    original_generate = model.model.generate
+
+    with pytest.raises(TranscriptionCancelled):
+        recognizer.transcribe_preview(
+            AudioArtifact(np.zeros(16000, dtype=np.float32), 16000),
+            ModelId.FAST,
+            cancel_event=event,
+        )
+
+    assert len(model.calls) == 1
+    assert recognizer._draft_tokens == (99, 151645)
+    assert model.model.generate == original_generate
+
+
+def test_draft_preview_generation_limit_cancellation_skips_retry_and_preserves_draft(
+    tmp_path, monkeypatch,
+):
+    from vim2.draft import GpuGenerationLimitError
+
+    event = threading.Event()
+
+    class CancellingLimitedDecoder(FakeDraftDecoder):
+        def generate(self):
+            event.set()
+            raise GpuGenerationLimitError([3] * 512)
+
+    monkeypatch.setattr("vim2.draft.GpuDraftDecoder", CancellingLimitedDecoder)
+    recognizer, loader, _ = _recognizer(tmp_path)
+    recognizer.load(ModelId.FAST)
+    recognizer._paths.hotwords_file.write_text("ADO\nKusto\nPR\nAI", encoding="utf-8")
+    recognizer.reload_hotwords()
+    recognizer._draft_tokens = (99, 151645)
+    model = loader.models[0]
+    original_generate = model.model.generate
+
+    with pytest.raises(TranscriptionCancelled):
+        recognizer.transcribe_preview(
+            AudioArtifact(np.zeros(16000, dtype=np.float32), 16000),
+            ModelId.FAST,
+            cancel_event=event,
+        )
+
+    assert len(model.calls) == 1
+    assert recognizer._draft_tokens == (99, 151645)
+    assert model.model.generate == original_generate
+
+
 def test_draft_preview_final_and_hotwords_reset_use_same_model(tmp_path, monkeypatch):
     monkeypatch.setattr("vim2.draft.GpuDraftDecoder", FakeDraftDecoder)
     recognizer, loader, _ = _recognizer(tmp_path)

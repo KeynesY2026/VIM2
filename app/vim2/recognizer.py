@@ -146,8 +146,14 @@ class QwenRecognizer:
 
         generation_model.generate = generate
         try:
-            # The decoder checks cancellation on each verification batch.
-            text = self.transcribe(audio, model_id)
+            # The decoder checks cancellation on each verification batch, while
+            # _transcribe_internal checks cancel_event before and between hotword retries.
+            text = self._transcribe_internal(
+                audio,
+                model_id,
+                cancel_event=cancel_event,
+                wrap_generate_for_cancel=False,
+            )
             if cancel_event is not None and cancel_event.is_set():
                 raise TranscriptionCancelled()
             if decoder is None:
@@ -361,6 +367,21 @@ class QwenRecognizer:
         *,
         cancel_event: threading.Event | None = None,
     ) -> str:
+        return self._transcribe_internal(
+            audio,
+            model_id,
+            cancel_event=cancel_event,
+            wrap_generate_for_cancel=True,
+        )
+
+    def _transcribe_internal(
+        self,
+        audio: AudioArtifact | Path,
+        model_id: ModelId,
+        *,
+        cancel_event: threading.Event | None = None,
+        wrap_generate_for_cancel: bool = True,
+    ) -> str:
         with self._lock:
             logger.info("Transcription started with model %s", model_id)
             if cancel_event is not None and cancel_event.is_set():
@@ -393,7 +414,11 @@ class QwenRecognizer:
             text_config = generation_model.thinker.model.config
             original_text_attention = text_config._attn_implementation
             original_generate = None
-            if cancel_event is not None and generation_model is not None:
+            if (
+                wrap_generate_for_cancel
+                and cancel_event is not None
+                and generation_model is not None
+            ):
                 original_generate = generation_model.generate
                 stopping_criterion = _CancellationStoppingCriteria(
                     cancel_event
