@@ -734,3 +734,75 @@ def test_configured_preview_interval_is_forwarded_to_view(
     controller.toggle_recording()
 
     assert view.preview_intervals == [500]
+
+
+def test_idle_draft_preview_ticks_skip_full_snapshot_worker_and_ui_churn(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from test_audio import FakeSoundDevice
+    from vim2.audio import AudioRecorder
+
+    now = [0.5]
+    monkeypatch.setattr("vim2.session.monotonic", lambda: now[0])
+    monkeypatch.setattr("webrtcvad.Vad.is_speech", lambda self, data, rate: any(data))
+
+    backend = FakeSoundDevice()
+    recorder = AudioRecorder(sounddevice=backend)
+    snapshot_calls: list[int | None] = []
+    original_snapshot = recorder.snapshot
+
+    def counting_snapshot(max_seconds=None):
+        snapshot_calls.append(max_seconds)
+        return original_snapshot(max_seconds=max_seconds)
+
+    recorder.snapshot = counting_snapshot
+
+    recognizer = FakeLifecycleRecognizer(["first", "second"])
+    recognizer.supports_live_draft = True
+    recognizer.reset_live_draft = lambda: None
+    recognizer.transcribe_preview = recognizer.transcribe
+    recognizer.transcribe_final = recognizer.transcribe
+
+    machine = StateMachine()
+    view = FakeView()
+    runner = DeferredRunner()
+    controller = AppController(
+        machine=machine,
+        settings=Settings(selected_model=ModelId.FAST),
+        settings_repository=FakeSettingsRepository(),
+        recognizer=recognizer,
+        session=VoiceSession(machine, recorder, recognizer, FakePaster()),
+        view=view,
+        task_runner=runner,
+        foreground_window=lambda: 321,
+    )
+    controller.start()
+    runner.complete_next()
+    controller.toggle_recording()
+    callback = backend.stream.kwargs["callback"]
+    callback(np.full((8_000, 1), 0.1, dtype=np.float32), 8_000, None, None)
+
+    states_before = list(view.states)
+    controller.request_preview()
+    assert snapshot_calls == []
+    assert runner.tasks == []
+    assert view.states == states_before
+
+    now[0] = 1.0
+    callback(np.full((8_000, 1), 0.1, dtype=np.float32), 8_000, None, None)
+    controller.request_preview()
+    assert len(runner.tasks) == 1
+    assert view.states[-1] is AppState.LIVE_TRANSCRIBING
+    runner.complete_next()
+    assert snapshot_calls == [60]
+    assert view.previews == ["first"]
+
+    states_after_first = list(view.states)
+    for tick in (1.5, 2.0, 2.5, 3.0):
+        now[0] = tick
+        callback(np.full((8_000, 1), 0.1, dtype=np.float32), 8_000, None, None)
+        controller.request_preview()
+    assert snapshot_calls == [60]
+    assert runner.tasks == []
+    assert view.states == states_after_first
+    recorder.cancel()

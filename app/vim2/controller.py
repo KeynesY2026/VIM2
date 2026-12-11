@@ -187,6 +187,20 @@ class AppController:
             return
         if self.state is not AppState.RECORDING:
             return
+        should_run_preview = getattr(
+            self._session, "should_run_preview", None
+        )
+        if should_run_preview is not None:
+            try:
+                if not should_run_preview():
+                    return
+            except TranscriptionCancelled:
+                return
+            except (OSError, RuntimeError, ValueError) as exc:
+                self._view.show_warning(
+                    f"实时转写失败，将在下一次刷新时重试：{exc}"
+                )
+                return
         self._preview_busy = True
         cancel_event = threading.Event()
         self._preview_cancel_event = cancel_event

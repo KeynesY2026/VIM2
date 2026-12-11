@@ -19,6 +19,10 @@ class PreviewActivity:
         self.last_speech_frame = 0
         self.last_signal_frame = 0
 
+    @property
+    def next_frame(self) -> int:
+        return self._next_frame
+
     def observe(self, audio: AudioArtifact) -> None:
         if audio.sample_rate != 16_000:
             raise ValueError("GPU preview activity detection requires 16000 Hz audio")
@@ -56,12 +60,16 @@ class DraftPreviewPolicy:
         self._flush_pending = False
         self._failed = False
 
+    @property
+    def next_frame(self) -> int:
+        return self._activity.next_frame
+
     def should_run(self, audio: AudioArtifact, now: float) -> bool:
         self._activity.observe(audio)
-        if audio.frame_count == 0:
+        if audio.end_frame == 0:
             return False
         if self._completed_at is None:
-            if audio.frame_count < audio.sample_rate:
+            if audio.end_frame < audio.sample_rate:
                 return False
             self._started_at = now
             return True
@@ -80,6 +88,8 @@ class DraftPreviewPolicy:
         return False
 
     def completed(self, audio: AudioArtifact, now: float, *, success: bool) -> None:
+        if success and audio.end_frame > self._activity.next_frame:
+            self._activity.observe(audio)
         self._completed_at = now
         duration = max(0.0, now - self._started_at)
         rest = max(

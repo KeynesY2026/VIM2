@@ -108,6 +108,7 @@ class VoiceSession:
         self._stable_prefix = StablePrefixTracker()
         self._capture_sealed = False
         self._draft_preview_policy: DraftPreviewPolicy | None = None
+        self._preview_policy_approved = False
         self._tail_overlap_seconds = tail_overlap_seconds
         self._preview_window_seconds = (
             MAX_PREVIEW_SECONDS
@@ -142,6 +143,7 @@ class VoiceSession:
         self._failure_details = None
         self._reset_live_draft()
         self._draft_preview_policy = policy
+        self._preview_policy_approved = False
         self._stable_prefix.reset()
         self._capture_sealed = False
         self._target_window = target_window
@@ -209,13 +211,45 @@ class VoiceSession:
         else:
             write_failure_case(destination, self._pending_audio, self._failure_details)
 
+    def should_run_preview(self) -> bool:
+        if self.state is not AppState.RECORDING or self._model_id is None:
+            return False
+        policy = self._draft_preview_policy
+        if policy is None:
+            return True
+        snapshot_since = getattr(self._recorder, "snapshot_since", None)
+        if snapshot_since is None:
+            self._preview_policy_approved = False
+            return True
+        delta = snapshot_since(policy.next_frame)
+        try:
+            should_run = policy.should_run(delta, monotonic())
+        finally:
+            self._recorder.discard(delta)
+        self._preview_policy_approved = should_run
+        return should_run
+
     def preview(
         self, *, cancel_event: threading.Event | None = None
     ) -> str | None:
         if self.state is not AppState.RECORDING or self._model_id is None:
             raise RuntimeError("No recording is in progress")
         if cancel_event is not None and cancel_event.is_set():
+            self._preview_policy_approved = False
             raise TranscriptionCancelled()
+        policy = self._draft_preview_policy
+        approved = self._preview_policy_approved
+        self._preview_policy_approved = False
+        if policy is not None and not approved:
+            snapshot_since = getattr(self._recorder, "snapshot_since", None)
+            if snapshot_since is not None:
+                delta = snapshot_since(policy.next_frame)
+                try:
+                    if not policy.should_run(delta, monotonic()):
+                        return None
+                finally:
+                    self._recorder.discard(delta)
+                approved = True
         artifact = self._recorder.snapshot(
             max_seconds=(
                 MAX_DRAFT_PREVIEW_SECONDS if self.uses_live_draft
@@ -224,8 +258,9 @@ class VoiceSession:
         )
         try:
             if (
-                self._draft_preview_policy is not None
-                and not self._draft_preview_policy.should_run(artifact, monotonic())
+                policy is not None
+                and not approved
+                and not policy.should_run(artifact, monotonic())
             ):
                 return None
             self._machine.transition_to(AppState.LIVE_TRANSCRIBING)
@@ -239,8 +274,8 @@ class VoiceSession:
                     success = True
                     return text
                 finally:
-                    if self._draft_preview_policy is not None:
-                        self._draft_preview_policy.completed(
+                    if policy is not None:
+                        policy.completed(
                             artifact, monotonic(), success=success
                         )
             text, is_complete = self._recognize_preview(
@@ -409,6 +444,7 @@ class VoiceSession:
             self._machine.transition_to(AppState.READY)
 
     def cancel(self) -> None:
+        self._preview_policy_approved = False
         self._reset_live_draft()
         if self.state is AppState.RECORDING:
             self._recorder.cancel()
@@ -423,6 +459,7 @@ class VoiceSession:
 
     def shutdown(self) -> None:
         self._shutting_down = True
+        self._preview_policy_approved = False
         self._failure_details = None
         if self.state in {AppState.RECORDING, AppState.LIVE_TRANSCRIBING}:
             self._recorder.cancel()

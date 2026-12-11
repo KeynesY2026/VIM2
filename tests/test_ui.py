@@ -725,3 +725,53 @@ def test_ready_state_parks_loading_overlay_off_screen() -> None:
 
     assert view.overlay.isVisible()
     assert view.overlay.x() == -9999
+
+
+def test_tray_icon_factory_caches_icons_by_state_color() -> None:
+    _app()
+    recording_icon = TrayIconFactory.create(AppState.RECORDING)
+    live_icon = TrayIconFactory.create(AppState.LIVE_TRANSCRIBING)
+    ready_icon = TrayIconFactory.create(AppState.READY)
+
+    assert recording_icon is live_icon
+    assert recording_icon is not ready_icon
+
+
+def test_render_state_skips_redundant_icon_and_microphone_menu_rebuilds(
+    monkeypatch,
+) -> None:
+    from test_audio import ReloadableSoundDevice
+    from vim2.audio import AudioRecorder
+
+    _app()
+    backend = ReloadableSoundDevice()
+    recorder = AudioRecorder(sounddevice=backend)
+    view = DesktopView()
+    view.bind_microphones(recorder)
+    view.render_state(AppState.READY, ModelId.FAST)
+    recorder.start()
+    view.render_state(AppState.RECORDING, ModelId.FAST)
+
+    icon_updates = []
+    original_set_icon = view.tray.setIcon
+    monkeypatch.setattr(
+        view.tray,
+        "setIcon",
+        lambda icon: icon_updates.append(icon) or original_set_icon(icon),
+    )
+    menu_clears = []
+    original_clear = view.microphone_menu.clear
+    monkeypatch.setattr(
+        view.microphone_menu,
+        "clear",
+        lambda: menu_clears.append(True) or original_clear(),
+    )
+
+    view.render_state(AppState.LIVE_TRANSCRIBING, ModelId.FAST)
+    view.render_state(AppState.RECORDING, ModelId.FAST)
+    view.render_state(AppState.LIVE_TRANSCRIBING, ModelId.FAST)
+
+    assert icon_updates == []
+    assert menu_clears == []
+    recorder.cancel()
+    view.overlay.close()

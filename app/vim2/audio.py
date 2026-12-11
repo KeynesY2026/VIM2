@@ -298,11 +298,11 @@ class AudioRecorder:
         return AudioArtifact(samples, self._sample_rate, warnings)
 
     def snapshot(self, max_seconds: int | None = None) -> AudioArtifact:
-        if self._stream is None:
-            raise RuntimeError("No recording is in progress")
         if max_seconds is not None and max_seconds <= 0:
             raise ValueError("max_seconds must be positive")
         with self._lock:
+            if self._stream is None:
+                raise RuntimeError("No recording is in progress")
             end_frame = self._captured_frames
             if max_seconds is None:
                 chunks = list(self._chunks)
@@ -311,14 +311,7 @@ class AudioRecorder:
                 requested_frames = min(
                     end_frame, max_seconds * self._sample_rate
                 )
-                chunks = []
-                selected_frames = 0
-                for chunk in reversed(self._chunks):
-                    chunks.append(chunk)
-                    selected_frames += len(chunk)
-                    if selected_frames >= requested_frames:
-                        break
-                chunks.reverse()
+                chunks = self._tail_chunks(requested_frames)
         samples = self._join_chunks(chunks)
         if len(samples) > requested_frames:
             samples = samples[-requested_frames:]
@@ -327,6 +320,43 @@ class AudioRecorder:
             self._sample_rate,
             start_frame=end_frame - len(samples),
         )
+
+    def snapshot_since(self, start_frame: int) -> AudioArtifact:
+        if start_frame < 0:
+            raise ValueError("start_frame must be non-negative")
+        with self._lock:
+            if self._stream is None:
+                raise RuntimeError("No recording is in progress")
+            end_frame = self._captured_frames
+            if end_frame <= start_frame:
+                return AudioArtifact(
+                    np.empty(0, dtype=np.float32),
+                    self._sample_rate,
+                    start_frame=end_frame,
+                )
+            requested_frames = end_frame - start_frame
+            chunks = self._tail_chunks(requested_frames)
+        samples = self._join_chunks(chunks)
+        if len(samples) > requested_frames:
+            samples = samples[-requested_frames:]
+        return AudioArtifact(
+            samples,
+            self._sample_rate,
+            start_frame=end_frame - len(samples),
+        )
+
+    def _tail_chunks(self, requested_frames: int) -> list[np.ndarray]:
+        if requested_frames <= 0:
+            return []
+        chunks: list[np.ndarray] = []
+        selected_frames = 0
+        for chunk in reversed(self._chunks):
+            chunks.append(chunk)
+            selected_frames += len(chunk)
+            if selected_frames >= requested_frames:
+                break
+        chunks.reverse()
+        return chunks
 
     @staticmethod
     def _join_chunks(chunks: list[np.ndarray]) -> np.ndarray:

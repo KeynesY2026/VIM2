@@ -620,3 +620,41 @@ def test_slice_from_rejects_frame_outside_recording(
 
     with pytest.raises(ValueError, match="existing audio frame"):
         recorder.slice_from(artifact, start_frame)
+
+
+def test_snapshot_since_returns_only_new_frames_and_empty_when_caught_up() -> None:
+    backend = FakeSoundDevice()
+    recorder = AudioRecorder(sounddevice=backend, sample_rate=4)
+    recorder.start()
+    assert backend.stream is not None
+    callback = backend.stream.kwargs["callback"]
+    callback(np.array([[1.0], [2.0]], dtype=np.float32), 2, None, None)
+    callback(np.array([[3.0], [4.0]], dtype=np.float32), 2, None, None)
+    callback(np.array([[5.0], [6.0]], dtype=np.float32), 2, None, None)
+    joined_frame_counts = []
+    original_join = recorder._join_chunks
+
+    def record_joined_chunks(chunks):
+        joined_frame_counts.append(sum(len(chunk) for chunk in chunks))
+        return original_join(chunks)
+
+    recorder._join_chunks = record_joined_chunks
+
+    delta = recorder.snapshot_since(3)
+
+    np.testing.assert_array_equal(
+        delta.samples, np.array([4.0, 5.0, 6.0], dtype=np.float32)
+    )
+    assert delta.start_frame == 3
+    assert delta.end_frame == 6
+    assert joined_frame_counts == [4]
+
+    empty = recorder.snapshot_since(6)
+    assert empty.frame_count == 0
+    assert empty.start_frame == 6
+    assert empty.end_frame == 6
+    assert joined_frame_counts == [4]
+
+    with pytest.raises(ValueError, match="start_frame"):
+        recorder.snapshot_since(-1)
+    recorder.cancel()

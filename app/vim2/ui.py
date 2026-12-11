@@ -80,17 +80,28 @@ class UiCapabilities:
 
 
 class TrayIconFactory:
-    @staticmethod
-    def create(state: AppState) -> QIcon:
+    _cache: dict[tuple[int, tuple[int, int, int]], QIcon] = {}
+
+    @classmethod
+    def create(cls, state: AppState) -> QIcon:
+        color = STATUS_COLORS[state]
+        app = QApplication.instance()
+        cache_key = (id(app), color)
+        cached = cls._cache.get(cache_key)
+        if cached is not None:
+            return cached
         pixmap = QPixmap(16, 16)
         pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(*STATUS_COLORS[state]))
+        painter.setBrush(QColor(*color))
         painter.drawEllipse(2, 2, 12, 12)
         painter.end()
-        return QIcon(pixmap)
+        icon = QIcon(pixmap)
+        if app is not None:
+            cls._cache[cache_key] = icon
+        return icon
 
 
 class _StatusDot(QWidget):
@@ -438,6 +449,13 @@ class DesktopView:
         self.tray.setContextMenu(self.menu)
         self.tray.setIcon(TrayIconFactory.create(AppState.STARTING))
         self.tray.setToolTip(STATUS_TOOLTIPS[AppState.STARTING])
+        self._rendered_state: AppState | None = None
+        self._rendered_model: ModelId | None = None
+        self._rendered_icon_color: tuple[int, int, int] | None = STATUS_COLORS[
+            AppState.STARTING
+        ]
+        self._rendered_tooltip: str | None = STATUS_TOOLTIPS[AppState.STARTING]
+        self._rendered_mic_signature: tuple[object, ...] | None = None
 
         self._controller = None
         self._restore_focus: Callable[[], None] | None = None
@@ -507,6 +525,7 @@ class DesktopView:
                 self.show_warning(f"无法刷新麦克风列表：{exc}")
                 self.microphone_menu.clear()
                 self.microphone_menu.setTitle("麦克风：不可用")
+                self._rendered_mic_signature = None
                 return
         self._render_microphones()
 
@@ -515,6 +534,24 @@ class DesktopView:
         if recorder is None:
             return
         current = recorder.current_input
+        devices = (
+            recorder.input_devices_cached
+            if self._microphone_selection_enabled
+            else ()
+        )
+        signature = (
+            self._microphone_selection_enabled,
+            recorder.follows_default,
+            current.key if current is not None else None,
+            current.name if current is not None else None,
+            tuple(
+                (device.key, device.name, device.is_default)
+                for device in devices
+            ),
+        )
+        if signature == self._rendered_mic_signature:
+            return
+        self._rendered_mic_signature = signature
         name = current.name if current is not None else "不可用"
         self.microphone_menu.setTitle(f"麦克风：{name}")
         # Do not enumerate or reinitialize PortAudio while a stream is open.
@@ -526,7 +563,7 @@ class DesktopView:
         default_action.triggered.connect(lambda: self._select_microphone(None))
         if not self._microphone_selection_enabled:
             return
-        for device in recorder.input_devices_cached:
+        for device in devices:
             label = f"{device.name}（系统默认）" if device.is_default else device.name
             action = self.microphone_menu.addAction(label)
             action.setCheckable(True)
@@ -550,39 +587,52 @@ class DesktopView:
         self._render_microphones()
 
     def render_state(self, state: AppState, model_id: ModelId) -> None:
-        capabilities = UiCapabilities.for_state(state)
-        self.tray.setIcon(TrayIconFactory.create(state))
-        self.tray.setToolTip(STATUS_TOOLTIPS[state])
-        self.status_action.setText(f"VIM2：{self._state_label(state)}")
-        self.model_menu.setEnabled(capabilities.can_switch_model)
-        for action in (
-            self.cpu_model_action,
-            self.fast_model_action,
-            self.accurate_model_action,
-        ):
-            action.setEnabled(capabilities.can_switch_model)
-        self.cpu_model_action.setChecked(model_id is ModelId.CPU)
-        self.fast_model_action.setChecked(model_id is ModelId.FAST)
-        self.accurate_model_action.setChecked(model_id is ModelId.ACCURATE)
-        self.reload_hotwords_action.setEnabled(state is AppState.READY)
-        self._microphone_selection_enabled = state is AppState.READY
+        state_changed = state is not self._rendered_state
+        model_changed = model_id is not self._rendered_model
+        icon_color = STATUS_COLORS[state]
+        if icon_color != self._rendered_icon_color:
+            self.tray.setIcon(TrayIconFactory.create(state))
+            self._rendered_icon_color = icon_color
+        tooltip = STATUS_TOOLTIPS[state]
+        if tooltip != self._rendered_tooltip:
+            self.tray.setToolTip(tooltip)
+            self._rendered_tooltip = tooltip
+        if state_changed:
+            capabilities = UiCapabilities.for_state(state)
+            self.status_action.setText(f"VIM2：{self._state_label(state)}")
+            self.model_menu.setEnabled(capabilities.can_switch_model)
+            for action in (
+                self.cpu_model_action,
+                self.fast_model_action,
+                self.accurate_model_action,
+            ):
+                action.setEnabled(capabilities.can_switch_model)
+            self.reload_hotwords_action.setEnabled(state is AppState.READY)
+            self._microphone_selection_enabled = state is AppState.READY
+        if model_changed:
+            self.cpu_model_action.setChecked(model_id is ModelId.CPU)
+            self.fast_model_action.setChecked(model_id is ModelId.FAST)
+            self.accurate_model_action.setChecked(model_id is ModelId.ACCURATE)
         self._render_microphones()
 
-        if state is AppState.MODEL_LOADING:
-            self.overlay.set_message(
-                "正在加载模型", MODEL_SPECS[model_id].display_name
-            )
-            self.overlay.show_for_window()
-        elif state is AppState.MODEL_SWITCHING:
-            self.overlay.set_message(
-                "正在切换识别模型", MODEL_SPECS[model_id].display_name
-            )
-            self.overlay.show_for_window()
-        elif state is AppState.FINALIZING:
-            self.overlay.set_message("正在识别", self._latest_preview)
-            self.overlay.show_on_current_screen()
-        elif state is AppState.READY:
-            self.overlay.fade_out()
+        if state_changed or model_changed:
+            if state is AppState.MODEL_LOADING:
+                self.overlay.set_message(
+                    "正在加载模型", MODEL_SPECS[model_id].display_name
+                )
+                self.overlay.show_for_window()
+            elif state is AppState.MODEL_SWITCHING:
+                self.overlay.set_message(
+                    "正在切换识别模型", MODEL_SPECS[model_id].display_name
+                )
+                self.overlay.show_for_window()
+            elif state is AppState.FINALIZING:
+                self.overlay.set_message("正在识别", self._latest_preview)
+                self.overlay.show_on_current_screen()
+            elif state is AppState.READY:
+                self.overlay.fade_out()
+        self._rendered_state = state
+        self._rendered_model = model_id
 
     def start_recording_timers(
         self,

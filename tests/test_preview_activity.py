@@ -87,3 +87,16 @@ def test_silence_audit_does_not_redecode_old_speech_still_in_window(monkeypatch)
     assert policy.should_run(tail, 6.0)
     policy.completed(tail, 6.0, success=True)
     assert not policy.should_run(AudioArtifact(samples[:21 * 16_000], 16_000), 21.0)
+
+
+def test_policy_accepts_incremental_slices_for_initial_one_second_gate():
+    from vim2.preview import DraftPreviewPolicy
+
+    policy = DraftPreviewPolicy()
+    first_half = AudioArtifact(np.zeros(8_000, dtype=np.float32), 16_000, start_frame=0)
+    assert not policy.should_run(first_half, 0.5)
+    assert policy.next_frame == 7_680
+    second_half = AudioArtifact(
+        np.zeros(8_320, dtype=np.float32), 16_000, start_frame=policy.next_frame
+    )
+    assert policy.should_run(second_half, 1.0)
