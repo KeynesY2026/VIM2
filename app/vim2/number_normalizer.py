@@ -29,6 +29,7 @@ _SPACED_CHINESE_DIGITS_RE = re.compile(
 _QUANTITY_SUFFIXES = frozenset(
     "年月日号个只本件次岁米斤克吨秒分时天周元角度章页项位名人台套张"
 )
+_SHIFEN_QUANTITY_FOLLOWERS = frozenset("钟之")
 
 _ENGLISH_DIGITS = {
     "zero": 0,
@@ -138,15 +139,38 @@ def _replace_spaced_chinese_digits(match: re.Match[str]) -> str:
     )
 
 
-def _replace_chinese_number(match: re.Match[str], source: str) -> str:
-    token = match.group(0)
-    next_character = source[match.end() : match.end() + 1]
+def _should_preserve_chinese_token(token: str, source: str, end: int) -> bool:
+    next_character = source[end : end + 1]
     if (
         len(token) == 1
         and next_character
         and _is_cjk_letter(next_character)
         and next_character not in _QUANTITY_SUFFIXES
     ):
+        return True
+    if token == "十" and next_character == "分":
+        after_next = source[end + 1 : end + 2]
+        if (
+            after_next
+            and _is_cjk_letter(after_next)
+            and after_next not in _SHIFEN_QUANTITY_FOLLOWERS
+        ):
+            return True
+    if token == "万一":
+        return True
+    if (
+        token == "千万"
+        and next_character
+        and _is_cjk_letter(next_character)
+        and next_character not in _QUANTITY_SUFFIXES
+    ):
+        return True
+    return False
+
+
+def _replace_chinese_number(match: re.Match[str], source: str) -> str:
+    token = match.group(0)
+    if _should_preserve_chinese_token(token, source, match.end()):
         return token
     value = _normalize_number_expression(
         token,
@@ -177,14 +201,12 @@ def _parse_complete_chinese_number(token: str) -> str | None:
 
 
 def _concatenate_chinese_number(token: str) -> str | None:
+    if "负" in token or "点" in token:
+        return None
     atoms = {**_DIGITS, **_SMALL_UNITS, **_LARGE_UNITS}
     parts: list[str] = []
     for character in token:
-        if character == "负":
-            parts.append("-")
-        elif character == "点":
-            parts.append(".")
-        elif character in atoms:
+        if character in atoms:
             parts.append(str(atoms[character]))
         else:
             return None
@@ -195,11 +217,13 @@ def _parse_chinese_number(token: str) -> str | None:
     negative = token.startswith("负")
     if negative:
         token = token[1:]
-    if not token:
+    if not token or "负" in token:
         return None
 
     integer_text, separator, decimal_text = token.partition("点")
-    if separator and (not decimal_text or "点" in decimal_text):
+    if separator and (
+        not integer_text or not decimal_text or "点" in decimal_text
+    ):
         return None
     integer = _parse_chinese_integer(integer_text)
     if integer is None:

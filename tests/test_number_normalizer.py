@@ -76,6 +76,61 @@ def test_converts_numbers_before_classifiers() -> None:
     assert normalizer.process("三个人") == "3个人"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "有一点问题",
+        "一点点",
+        "九点半",
+        "下午三点",
+        "三点钟",
+        "三点二十分",
+        "十点十分",
+        "点一下",
+        "点一个菜",
+        "点个赞",
+        "重点。",
+        "胜负",
+        "正负号",
+        "负分",
+        "辜负。",
+        "一负二",
+        "负负得正",
+        "十分感谢",
+        "十分重要",
+        "十分满意",
+        "万一出错了怎么办",
+        "千万不要忘记",
+    ],
+)
+def test_preserves_common_chinese_phrases_with_dot_negative_or_adverbs(
+    text: str,
+) -> None:
+    assert NumberNormalizer().process(text) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("零点五", "0.5"),
+        ("一点五米", "1.5米"),
+        ("负零点二五", "-0.25"),
+        ("负十度", "-10度"),
+        ("三点一四一五九", "3.14159"),
+        ("百分之三点五", "3.5%"),
+        ("十分钟", "10分钟"),
+        ("十分之一", "10分之1"),
+        ("得了十分。", "得了10分。"),
+        ("九十分", "90分"),
+        ("一千万", "10000000"),
+    ],
+)
+def test_still_normalizes_valid_chinese_decimals_negatives_and_quantities(
+    text: str, expected: str
+) -> None:
+    assert NumberNormalizer().process(text) == expected
+
+
 def test_additional_language_can_be_injected_without_changing_dispatcher() -> None:
     class ExampleLanguageAdapter:
         def process(self, text: str) -> str:
