@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ctypes
 import logging
-import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -34,6 +33,7 @@ from vim2.hotkey import (
 from vim2.hotwords import HotwordRepository
 from vim2.paths import AppPaths
 from vim2.postprocessing import create_text_postprocessor
+from vim2.preflight import PreflightChecker
 from vim2.recognizer import QwenRecognizer
 from vim2.session import VoiceSession
 from vim2.state import AppState, StateMachine
@@ -172,9 +172,14 @@ def _enable_per_monitor_dpi() -> None:
     user32().SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 
 
-def _restart_process(paths: AppPaths) -> None:
-    os.execv(
-        sys.executable,
+def _restart_process(
+    paths: AppPaths,
+    *,
+    guard: SingleInstanceGuard | None = None,
+) -> subprocess.Popen[bytes]:
+    if guard is not None:
+        guard.close()
+    return subprocess.Popen(
         [
             sys.executable,
             "-m",
@@ -183,6 +188,7 @@ def _restart_process(paths: AppPaths) -> None:
             str(paths.root),
             "--windowed",
         ],
+        close_fds=True,
     )
 
 
@@ -283,6 +289,9 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         foreground_window=foreground,
         restart_application=lambda: app.exit(RESTART_EXIT_CODE),
         open_hotwords_file=hotword_editor.open,
+        preflight_check=lambda model_id: PreflightChecker(paths).check(
+            model_id, check_cuda=False
+        ),
     )
     hotword_editor.changed.connect(controller.hotwords_file_changed)
     bridge.toggle_requested.connect(controller.toggle_recording)
@@ -329,5 +338,6 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         logging.getLogger(__name__).info(
             "Restarting to isolate model backend"
         )
-        _restart_process(paths)
+        _restart_process(paths, guard=guard)
+        return 0
     return exit_code

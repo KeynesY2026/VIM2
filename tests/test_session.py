@@ -722,6 +722,11 @@ def test_stable_checkpoint_uses_bounded_snapshot_absolute_end_frame(
                 16_000,
                 start_frame=32_000,
             ),
+            AudioArtifact(
+                np.zeros(128_000, dtype=np.float32),
+                16_000,
+                start_frame=64_000,
+            ),
         ]
     )
     recorder.snapshot = lambda max_seconds=None: next(snapshots)
@@ -729,7 +734,11 @@ def test_stable_checkpoint_uses_bounded_snapshot_absolute_end_frame(
         _ready_machine(),
         recorder,
         FakeRecognizer(
-            ["第一句。第二句。未完成", "第一句。第二句。第三句。"]
+            [
+                "第一句。第二句。未完成",
+                "第一句。第二句。第三句。",
+                "第一句。第二句。第三句。第四句。",
+            ]
         ),
         FakePaster(),
     )
@@ -737,8 +746,10 @@ def test_stable_checkpoint_uses_bounded_snapshot_absolute_end_frame(
 
     session.preview()
     session.preview()
+    session.preview()
 
     assert session._stable_prefix.checkpoint is not None
+    assert session._stable_prefix.checkpoint.prefix == "第一句。第二句。第三句。"
     assert session._stable_prefix.checkpoint.frame_count == 160_000
 
 
@@ -1232,3 +1243,130 @@ def test_begin_shutdown_prevents_pasting_after_final_recognition(
     assert paster.calls == []
     assert len(recorder.discarded) == 1
     assert machine.current is AppState.FINALIZING
+
+
+def test_cpu_session_gates_preview_by_duration_activity_and_rest_without_webrtcvad(
+    monkeypatch,
+) -> None:
+    import sys
+
+    from test_audio import FakeSoundDevice
+    from vim2.audio import AudioRecorder
+
+    monkeypatch.setitem(sys.modules, "webrtcvad", None)
+    now = [0.5]
+    monkeypatch.setattr("vim2.session.monotonic", lambda: now[0])
+
+    backend = FakeSoundDevice()
+    recorder = AudioRecorder(sounddevice=backend)
+
+    class SlowCpuRecognizer(FakeRecognizer):
+        def transcribe(self, artifact, model_id, *, cancel_event=None):
+            if len(self.calls) == 0:
+                now[0] += 2.2  # rest = 2.2 / 0.55 - 2.2 = 1.8s -> next_at = 5.0
+            return super().transcribe(artifact, model_id, cancel_event=cancel_event)
+
+    recognizer = SlowCpuRecognizer(["first", "second", "final"])
+    session = VoiceSession(
+        _ready_machine(), recorder, recognizer, FakePaster()
+    )
+    session.start(target_window=7, model_id=ModelId.CPU)
+    callback = backend.stream.kwargs["callback"]
+
+    # < 1.0 s -> skipped before snapshot
+    callback(np.full((8_000, 1), 0.05, dtype=np.float32), 8_000, None, None)
+    assert not session.should_run_preview()
+    assert session.preview() is None
+    assert recognizer.calls == []
+
+    # >= 1.0 s -> first preview runs
+    now[0] = 1.0
+    callback(np.full((8_000, 1), 0.05, dtype=np.float32), 8_000, None, None)
+    assert session.should_run_preview()
+    assert session.preview() == "first"
+
+    # During adaptive rest window (until 5.0) -> skipped even with speech
+    now[0] = 4.5
+    callback(np.full((16_000, 1), 0.05, dtype=np.float32), 16_000, None, None)
+    assert not session.should_run_preview()
+    assert session.preview() is None
+
+    # After rest window -> second preview runs
+    now[0] = 5.0
+    assert session.should_run_preview()
+    assert session.preview() == "second"
+
+    # Long silence after pause (> 0.8s silence appended before completing next)
+    callback(np.zeros((32_000, 1), dtype=np.float32), 32_000, None, None)
+    now[0] = 7.0
+    assert session.should_run_preview()  # one flush_pending preview
+    recognizer.responses.insert(0, "flushed")
+    assert session.preview() == "flushed"
+
+    callback(np.zeros((32_000, 1), dtype=np.float32), 32_000, None, None)
+    now[0] = 15.0
+    assert not session.should_run_preview()
+    assert session.preview() is None
+
+    assert session.stop() == "final"
+
+
+def test_recognize_tail_logs_merged_and_fallback_outcomes(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    import logging
+
+    monkeypatch.setattr("vim2.session.MAX_PREVIEW_SECONDS", 90)
+    artifact = _long_artifact(tmp_path)
+
+    # Case 1: merged
+    recorder = FakeRecorder(artifact)
+    recorder.snapshots = [
+        AudioArtifact(np.zeros(640_000, dtype=np.float32), 16_000)
+    ]
+    session = VoiceSession(
+        _ready_machine(),
+        recorder,
+        FakeRecognizer(
+            ["第一句。未完成", "第一句。变化", "第一句。继续", "第一句。尾句。"]
+        ),
+        FakePaster(),
+    )
+    session.start(target_window=7, model_id=ModelId.CPU)
+    for _ in range(3):
+        session.preview()
+    with caplog.at_level(logging.INFO, logger="vim2.session"):
+        assert session.stop() == "第一句。尾句。"
+    assert "Final tail recognition:" in caplog.text
+    assert "start_frame=608000" in caplog.text
+    assert "tail_duration=22.000s" in caplog.text
+    assert "outcome=merged" in caplog.text
+    assert "elapsed=" in caplog.text
+
+    # Case 2: fallback_full
+    caplog.clear()
+    recorder2 = FakeRecorder(artifact)
+    recorder2.snapshots = [
+        AudioArtifact(np.zeros(640_000, dtype=np.float32), 16_000)
+    ]
+    session2 = VoiceSession(
+        _ready_machine(),
+        recorder2,
+        FakeRecognizer(
+            [
+                "第一句。未完成",
+                "第一句。变化",
+                "第一句。继续",
+                "没有锚点。",
+                "第一句。完整结果。",
+            ]
+        ),
+        FakePaster(),
+    )
+    session2.start(target_window=7, model_id=ModelId.CPU)
+    for _ in range(3):
+        session2.preview()
+    with caplog.at_level(logging.INFO, logger="vim2.session"):
+        assert session2.stop() == "第一句。完整结果。"
+    assert "start_frame=608000" in caplog.text
+    assert "outcome=fallback_full" in caplog.text

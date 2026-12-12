@@ -903,3 +903,87 @@ def test_shutdown_during_finalizing_blocks_paste_and_late_callbacks(
     assert controller.state is AppState.EXITING
     assert view.errors == []
     assert view.retry_errors == []
+
+
+def test_cross_backend_model_switch_aborts_on_preflight_failure(
+    tmp_path: Path,
+) -> None:
+    from vim2.preflight import PreflightResult
+
+    machine = StateMachine()
+    recognizer = FakeLifecycleRecognizer()
+    recorder = FakeRecorder(tmp_path)
+    paster = FakePaster()
+    view = FakeView()
+    repository = FakeSettingsRepository()
+    restart_calls: list[bool] = []
+    checked_models: list[ModelId] = []
+
+    def failing_preflight(model_id: ModelId) -> PreflightResult:
+        checked_models.append(model_id)
+        return PreflightResult(
+            ("Model is incomplete: missing weights", "Python dependency is missing: torch")
+        )
+
+    controller = AppController(
+        machine=machine,
+        settings=Settings(selected_model=ModelId.CPU),
+        settings_repository=repository,
+        recognizer=recognizer,
+        session=VoiceSession(machine, recorder, recognizer, paster),
+        view=view,
+        task_runner=ImmediateRunner(),
+        foreground_window=lambda: 321,
+        restart_application=lambda: restart_calls.append(True),
+        preflight_check=failing_preflight,
+    )
+    controller.start()
+
+    controller.switch_model(ModelId.FAST)
+
+    assert checked_models == [ModelId.FAST]
+    assert controller.selected_model is ModelId.CPU
+    assert controller.state is AppState.READY
+    assert repository.saved_models == []
+    assert repository.saved == []
+    assert restart_calls == []
+    assert recognizer.switched == []
+    assert len(view.errors) == 1
+    assert "Model is incomplete: missing weights" in view.errors[0]
+    assert "Python dependency is missing: torch" in view.errors[0]
+
+
+def test_cross_backend_model_switch_defaults_to_preflight_checker_with_paths(
+    tmp_path: Path,
+) -> None:
+    from vim2.paths import AppPaths
+
+    machine = StateMachine()
+    recognizer = FakeLifecycleRecognizer()
+    recognizer._paths = AppPaths.from_root(tmp_path)
+    recorder = FakeRecorder(tmp_path)
+    paster = FakePaster()
+    view = FakeView()
+    repository = FakeSettingsRepository()
+    restart_calls: list[bool] = []
+    controller = AppController(
+        machine=machine,
+        settings=Settings(selected_model=ModelId.CPU),
+        settings_repository=repository,
+        recognizer=recognizer,
+        session=VoiceSession(machine, recorder, recognizer, paster),
+        view=view,
+        task_runner=ImmediateRunner(),
+        foreground_window=lambda: 321,
+        restart_application=lambda: restart_calls.append(True),
+    )
+    controller.start()
+
+    controller.switch_model(ModelId.FAST)
+
+    assert controller.selected_model is ModelId.CPU
+    assert controller.state is AppState.READY
+    assert repository.saved_models == []
+    assert restart_calls == []
+    assert len(view.errors) == 1
+    assert "Model is incomplete" in view.errors[0]

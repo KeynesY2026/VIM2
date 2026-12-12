@@ -221,3 +221,45 @@ def test_cleanup_stops_hotkey_and_waits_for_workers_before_unloading_model() -> 
         "foreground.close",
         "guard.close",
     ]
+
+
+def test_restart_process_uses_popen_with_spaced_paths_and_closes_guard_first(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sys
+
+    from vim2.paths import AppPaths
+
+    spaced_root = tmp_path / "OneDrive - Microsoft" / "VIM2 App"
+    spaced_root.mkdir(parents=True)
+    paths = AppPaths.from_root(spaced_root)
+
+    events: list[object] = []
+
+    class FakeGuard:
+        def close(self) -> None:
+            events.append("guard.close")
+
+    def fake_popen(args, **kwargs):
+        events.append(("popen", list(args), kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr(qt_runtime.subprocess, "Popen", fake_popen)
+
+    qt_runtime._restart_process(paths, guard=FakeGuard())
+
+    assert events == [
+        "guard.close",
+        (
+            "popen",
+            [
+                sys.executable,
+                "-m",
+                "vim2",
+                "--root",
+                str(paths.root),
+                "--windowed",
+            ],
+            {"close_fds": True},
+        ),
+    ]

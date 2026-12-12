@@ -16,7 +16,7 @@ from vim2.postprocessing import (
     TextPostProcessor,
     TextPostProcessingPipeline,
 )
-from vim2.preview import DraftPreviewPolicy
+from vim2.preview import CpuPreviewPolicy, DraftPreviewPolicy
 from vim2.recognizer import TranscriptionCancelled
 from vim2.state import AppState, StateMachine
 from vim2.transcript import (
@@ -107,7 +107,7 @@ class VoiceSession:
         self._shutting_down = False
         self._stable_prefix = StablePrefixTracker()
         self._capture_sealed = False
-        self._draft_preview_policy: DraftPreviewPolicy | None = None
+        self._preview_policy: DraftPreviewPolicy | None = None
         self._preview_policy_approved = False
         self._tail_overlap_seconds = tail_overlap_seconds
         self._preview_window_seconds = (
@@ -138,11 +138,16 @@ class VoiceSession:
     def start(self, *, target_window: int, model_id: ModelId) -> None:
         if self.state is not AppState.READY:
             raise RuntimeError(f"Cannot start recording while {self.state.value}")
-        policy = DraftPreviewPolicy() if self.uses_live_draft else None
+        if self.uses_live_draft:
+            policy: DraftPreviewPolicy | None = DraftPreviewPolicy()
+        elif callable(getattr(self._recorder, "snapshot_since", None)):
+            policy = CpuPreviewPolicy()
+        else:
+            policy = None
         self._recorder.start()
         self._failure_details = None
         self._reset_live_draft()
-        self._draft_preview_policy = policy
+        self._preview_policy = policy
         self._preview_policy_approved = False
         self._stable_prefix.reset()
         self._capture_sealed = False
@@ -150,12 +155,24 @@ class VoiceSession:
         self._model_id = model_id
         self._warnings = ()
         if policy is not None:
+            policy_label = (
+                "GPU preview policy" if self.uses_live_draft else "Preview policy"
+            )
+            window_seconds = (
+                MAX_DRAFT_PREVIEW_SECONDS
+                if self.uses_live_draft
+                else self._preview_window_seconds
+            )
             logging.getLogger(__name__).info(
-                "GPU preview policy: window=%ds interval=%.1fs min_rest=%.1fs "
+                "%s: window=%ds interval=%.1fs min_rest=%.1fs "
                 "busy_budget=%.2f pause=%.1fs audit=%.1fs",
-                MAX_DRAFT_PREVIEW_SECONDS, policy.INTERVAL_SECONDS,
-                policy.MIN_REST_SECONDS, policy.MAX_BUSY_FRACTION,
-                policy.PAUSE_SECONDS, policy.AUDIT_SECONDS,
+                policy_label,
+                window_seconds,
+                policy.INTERVAL_SECONDS,
+                policy.MIN_REST_SECONDS,
+                policy.MAX_BUSY_FRACTION,
+                policy.PAUSE_SECONDS,
+                policy.AUDIT_SECONDS,
             )
         self._machine.transition_to(AppState.RECORDING)
 
@@ -243,7 +260,7 @@ class VoiceSession:
             or self._model_id is None
         ):
             return False
-        policy = self._draft_preview_policy
+        policy = self._preview_policy
         if policy is None:
             return True
         snapshot_since = getattr(self._recorder, "snapshot_since", None)
@@ -281,7 +298,7 @@ class VoiceSession:
         )
         if self.state not in valid_states or self._model_id is None:
             raise RuntimeError("No recording is in progress")
-        policy = self._draft_preview_policy
+        policy = self._preview_policy
         approved = self._preview_policy_approved
         self._preview_policy_approved = False
         if policy is not None and not approved:
@@ -329,12 +346,20 @@ class VoiceSession:
                         policy.completed(
                             artifact, monotonic(), success=success
                         )
-            text, is_complete = self._recognize_preview(
-                artifact, self._model_id, cancel_event=cancel_event
-            )
-            if is_complete:
-                self._stable_prefix.observe(text, artifact.end_frame)
-            return text
+            success = False
+            try:
+                text, is_complete = self._recognize_preview(
+                    artifact, self._model_id, cancel_event=cancel_event
+                )
+                if is_complete:
+                    self._stable_prefix.observe(text, artifact.end_frame)
+                success = True
+                return text
+            finally:
+                if policy is not None:
+                    policy.completed(
+                        artifact, monotonic(), success=success
+                    )
         finally:
             self._recorder.discard(artifact)
             if (
@@ -470,12 +495,36 @@ class VoiceSession:
         checkpoint: StableCheckpoint,
         start_frame: int,
     ) -> str | None:
+        started_at = monotonic()
         tail: AudioArtifact | None = None
+        tail_duration = (
+            max(0, artifact.frame_count - start_frame) / artifact.sample_rate
+        )
         try:
             tail = self._recorder.slice_from(artifact, start_frame)
+            tail_duration = tail.duration_seconds
             text = self._recognizer.transcribe(tail, model_id).strip()
-            return merge_stable_tail(checkpoint, text)
-        except RECOGNITION_ERRORS:
+            merged = merge_stable_tail(checkpoint, text)
+            elapsed = max(0.0, monotonic() - started_at)
+            logging.getLogger(__name__).info(
+                "Final tail recognition: start_frame=%d tail_duration=%.3fs "
+                "outcome=%s elapsed=%.3fs",
+                start_frame,
+                tail_duration,
+                "merged" if merged is not None else "fallback_full",
+                elapsed,
+            )
+            return merged
+        except RECOGNITION_ERRORS as exc:
+            elapsed = max(0.0, monotonic() - started_at)
+            logging.getLogger(__name__).info(
+                "Final tail recognition: start_frame=%d tail_duration=%.3fs "
+                "outcome=fallback_full error=%s elapsed=%.3fs",
+                start_frame,
+                tail_duration,
+                type(exc).__name__,
+                elapsed,
+            )
             return None
         finally:
             if tail is not None:

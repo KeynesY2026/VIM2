@@ -4,6 +4,7 @@ import unicodedata
 from dataclasses import dataclass
 
 SENTENCE_ENDINGS = frozenset("。！？.!?")
+_CLOSING_PUNCTUATION = frozenset("\"'”’」』】）》〉)]}")
 _CJK_NAME_PARTS = ("HIRAGANA", "KATAKANA", "BOPOMOFO")
 _COMMON_LETTER_PREFIXES = {
     "CIRCLED",
@@ -35,8 +36,12 @@ class StablePrefixTracker:
         self._candidate = ""
         self._matches = 0
         self._checkpoint: StableCheckpoint | None = None
+        self._observed_frames: dict[str, int] = {}
+        self._last_frame_count: int | None = None
 
     def observe(self, text: str, frame_count: int) -> None:
+        previous_frame_count = self._last_frame_count
+        self._last_frame_count = frame_count
         prefix = _complete_prefix(text.strip())
         if not prefix:
             self._candidate = ""
@@ -46,15 +51,23 @@ class StablePrefixTracker:
             self._candidate = ""
             self._matches = 0
             return
+        self._observed_frames.setdefault(prefix, frame_count)
         confirmed = _prefix_before_last_sentence(prefix)
         if confirmed and (
             self._checkpoint is None
             or len(confirmed) > len(self._checkpoint.prefix)
         ):
+            confirmed_frame = self._observed_frames.get(confirmed)
+            if confirmed_frame is None:
+                confirmed_frame = (
+                    previous_frame_count
+                    if previous_frame_count is not None
+                    else frame_count
+                )
             self._checkpoint = StableCheckpoint(
                 prefix=confirmed,
                 anchor=_last_sentence(confirmed),
-                frame_count=frame_count,
+                frame_count=confirmed_frame,
             )
         if prefix == self._candidate:
             self._matches += 1
@@ -125,9 +138,28 @@ def _writing_system(character: str) -> str | None:
     return parts[0]
 
 
+def _is_sentence_ending(text: str, index: int) -> bool:
+    character = text[index]
+    if character not in SENTENCE_ENDINGS:
+        return False
+    if character != ".":
+        return True
+    next_index = index + 1
+    while next_index < len(text) and text[next_index] in SENTENCE_ENDINGS:
+        next_index += 1
+    if next_index >= len(text):
+        return True
+    next_char = text[next_index]
+    return next_char.isspace() or next_char in _CLOSING_PUNCTUATION
+
+
 def _complete_prefix(text: str) -> str:
     final_ending = max(
-        (index for index, character in enumerate(text) if character in SENTENCE_ENDINGS),
+        (
+            index
+            for index in range(len(text))
+            if _is_sentence_ending(text, index)
+        ),
         default=-1,
     )
     return text[: final_ending + 1]
@@ -144,14 +176,14 @@ def _last_sentence(prefix: str) -> str:
     terminator_start = len(prefix)
     while (
         terminator_start > 0
-        and prefix[terminator_start - 1] in SENTENCE_ENDINGS
+        and _is_sentence_ending(prefix, terminator_start - 1)
     ):
         terminator_start -= 1
     previous_ending = max(
         (
             index
-            for index, character in enumerate(prefix[:terminator_start])
-            if character in SENTENCE_ENDINGS
+            for index in range(terminator_start)
+            if _is_sentence_ending(prefix, index)
         ),
         default=-1,
     )

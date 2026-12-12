@@ -9,6 +9,8 @@ from typing import Callable, Protocol
 from vim2.config import Settings
 from vim2.hotwords import HotwordSnapshot
 from vim2.models import MODEL_SPECS, ModelId
+from vim2.paths import AppPaths
+from vim2.preflight import PreflightChecker, PreflightResult
 from vim2.recognizer import TranscriptionCancelled
 from vim2.session import FinalRecognitionError, VoiceSession
 from vim2.state import AppState, StateMachine
@@ -84,6 +86,7 @@ class AppController:
         foreground_window: Callable[[], int],
         restart_application: Callable[[], None] = lambda: None,
         open_hotwords_file: Callable[[], bool] = lambda: False,
+        preflight_check: Callable[[ModelId], PreflightResult] | None = None,
     ) -> None:
         self._machine = machine
         self._settings = settings
@@ -95,6 +98,20 @@ class AppController:
         self._foreground_window = foreground_window
         self._restart_application = restart_application
         self._open_hotwords_file = open_hotwords_file
+        if preflight_check is not None:
+            self._preflight_check: Callable[[ModelId], PreflightResult] | None = (
+                preflight_check
+            )
+        else:
+            recognizer_paths = getattr(recognizer, "_paths", None)
+            if isinstance(recognizer_paths, AppPaths):
+                self._preflight_check = (
+                    lambda model_id, paths=recognizer_paths: PreflightChecker(
+                        paths
+                    ).check(model_id, check_cuda=False)
+                )
+            else:
+                self._preflight_check = None
         self._preview_busy = False
         self._preview_pending = False
         self._preview_cancel_event: threading.Event | None = None
@@ -470,6 +487,21 @@ class AppController:
             MODEL_SPECS[model_id].backend
             is not MODEL_SPECS[self.selected_model].backend
         ):
+            if self._preflight_check is not None:
+                result = self._preflight_check(model_id)
+                if not result.ok:
+                    details = "\n".join(
+                        f"- {error}" for error in result.errors
+                    )
+                    logger.warning(
+                        "Cross-backend model switch to %s blocked by preflight: %s",
+                        model_id,
+                        "; ".join(result.errors),
+                    )
+                    self._view.show_error(
+                        f"无法切换到模型 {MODEL_SPECS[model_id].display_name}：\n{details}"
+                    )
+                    return
             self._settings = replace(
                 self._settings, selected_model=model_id
             )

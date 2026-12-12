@@ -30,6 +30,39 @@ _QUANTITY_SUFFIXES = frozenset(
     "年月日号个只本件次岁米斤克吨秒分时天周元角度章页项位名人台套张"
 )
 _SHIFEN_QUANTITY_FOLLOWERS = frozenset("钟之")
+_APPROXIMATE_CHINESE_PAIRS = frozenset(
+    {
+        "一二",
+        "一两",
+        "二三",
+        "两三",
+        "三两",
+        "三四",
+        "三五",
+        "四五",
+        "五六",
+        "六七",
+        "七八",
+        "八九",
+    }
+)
+_ENGLISH_ONE_PRECEDING_WORDS = frozenset(
+    {
+        "no",
+        "this",
+        "that",
+        "which",
+        "each",
+        "every",
+        "any",
+        "another",
+        "some",
+        "the",
+    }
+)
+_ENGLISH_ONE_FOLLOWING_WORDS = frozenset({"of"})
+_PRECEDING_ENGLISH_WORD_RE = re.compile(r"([A-Za-z]+)[ \t-]+$")
+_FOLLOWING_ENGLISH_WORD_RE = re.compile(r"^[ \t]+([A-Za-z]+)(?![A-Za-z])")
 
 _ENGLISH_DIGITS = {
     "zero": 0,
@@ -102,7 +135,9 @@ class ChineseNumberAdapter:
 
 class EnglishNumberAdapter:
     def process(self, text: str) -> str:
-        return _ENGLISH_NUMBER_RE.sub(_replace_english_number, text)
+        return _ENGLISH_NUMBER_RE.sub(
+            lambda match: _replace_english_number(match, text), text
+        )
 
 
 class NumberNormalizer:
@@ -157,6 +192,12 @@ def _should_preserve_chinese_token(token: str, source: str, end: int) -> bool:
         ):
             return True
     if token == "万一":
+        return True
+    if (
+        token in _APPROXIMATE_CHINESE_PAIRS
+        and next_character
+        and _is_cjk_letter(next_character)
+    ):
         return True
     if (
         token == "千万"
@@ -225,6 +266,12 @@ def _parse_chinese_number(token: str) -> str | None:
         not integer_text or not decimal_text or "点" in decimal_text
     ):
         return None
+    if (
+        not separator
+        and not negative
+        and all(character in _DIGITS for character in integer_text)
+    ):
+        return "".join(str(_DIGITS[character]) for character in integer_text)
     integer = _parse_chinese_integer(integer_text)
     if integer is None:
         return None
@@ -268,8 +315,32 @@ def _parse_chinese_integer(token: str) -> int | None:
     return total + section + digit
 
 
-def _replace_english_number(match: re.Match[str]) -> str:
+def _should_preserve_english_token(
+    token: str, source: str, start: int, end: int
+) -> bool:
+    if token.lower() != "one":
+        return False
+    preceding = _PRECEDING_ENGLISH_WORD_RE.search(source[:start])
+    if (
+        preceding is not None
+        and preceding.group(1).lower() in _ENGLISH_ONE_PRECEDING_WORDS
+    ):
+        return True
+    following = _FOLLOWING_ENGLISH_WORD_RE.match(source[end:])
+    if (
+        following is not None
+        and following.group(1).lower() in _ENGLISH_ONE_FOLLOWING_WORDS
+    ):
+        return True
+    return False
+
+
+def _replace_english_number(match: re.Match[str], source: str) -> str:
     token = match.group(0)
+    if _should_preserve_english_token(
+        token, source, match.start(), match.end()
+    ):
+        return token
     value = _normalize_number_expression(
         token,
         _parse_complete_english_number,
@@ -291,7 +362,6 @@ def _parse_complete_english_number(token: str) -> str | None:
     else:
         integer_words = words
         decimal_words = []
-    integer_words = [word for word in integer_words if word != "and"]
     integer = _parse_english_integer(integer_words)
     if integer is None or any(word not in _ENGLISH_DIGITS for word in decimal_words):
         return None
@@ -320,6 +390,10 @@ def _parse_english_integer(words: list[str]) -> int | None:
         total += chunk_value * scale
         chunk = []
         previous_scale = scale
+    if not chunk:
+        return total if total > 0 else None
+    if total > 0 and chunk[:1] == ["and"]:
+        chunk = chunk[1:]
     chunk_value = _parse_english_chunk(chunk)
     return None if chunk_value is None else total + chunk_value
 
@@ -362,6 +436,9 @@ def _parse_english_under_hundred(words: list[str]) -> int | None:
 
 
 def _concatenate_english_number(token: str) -> str | None:
+    words = re.split(r"[ -]+", token.lower())
+    if "and" in words:
+        return None
     atoms = {
         **_ENGLISH_SMALL,
         **_ENGLISH_TENS,
@@ -369,13 +446,11 @@ def _concatenate_english_number(token: str) -> str | None:
         **_ENGLISH_SCALES,
     }
     parts: list[str] = []
-    for word in re.split(r"[ -]+", token.lower()):
+    for word in words:
         if word in {"minus", "negative"}:
             parts.append("-")
         elif word == "point":
             parts.append(".")
-        elif word == "and":
-            continue
         elif word in atoms:
             parts.append(str(atoms[word]))
         else:

@@ -139,3 +139,84 @@ def test_additional_language_can_be_injected_without_changing_dispatcher() -> No
     normalizer = NumberNormalizer(adapters=[ExampleLanguageAdapter()])
 
     assert normalizer.process("deux fichiers") == "2 fichiers"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("零零七", "007"),
+        ("零一零", "010"),
+        ("验证码零零七", "验证码007"),
+        ("零点五", "0.5"),
+    ],
+)
+def test_preserves_leading_zeros_in_pure_chinese_digit_sequences(
+    text: str, expected: str
+) -> None:
+    assert NumberNormalizer().process(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "略知一二事",
+        "一两次不行，等三两天",
+        "两三个",
+        "三五天",
+        "七八个人",
+        "大约四五次",
+        "五六分钟",
+        "六七项任务",
+        "八九成",
+    ],
+)
+def test_preserves_common_two_char_chinese_approximate_number_phrases(
+    text: str,
+) -> None:
+    assert NumberNormalizer().process(text) == text
+
+
+def test_still_normalizes_two_char_digits_not_followed_by_chinese_noun() -> None:
+    assert NumberNormalizer().process("编号三五。") == "编号35。"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("pick one and two", "pick one and two"),
+        ("pick twenty and five", "pick twenty and five"),
+        ("one hundred and six", "106"),
+        ("two thousand and five", "2005"),
+    ],
+)
+def test_english_and_is_not_blindly_concatenated(
+    text: str, expected: str
+) -> None:
+    assert NumberNormalizer().process(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("no one knows", "no one knows"),
+        ("this one works", "this one works"),
+        ("that one failed", "that one failed"),
+        ("which one should we use", "which one should we use"),
+        ("each one passes", "each one passes"),
+        ("every one counts", "every one counts"),
+        ("any one works", "any one works"),
+        ("another one arrived", "another one arrived"),
+        ("some one called", "some one called"),
+        ("the one we picked", "the one we picked"),
+        ("one of the best", "one of the best"),
+        ("One of us", "One of us"),
+        ("version one two three", "version 123"),
+        ("code one ten", "code 110"),
+        ("twenty five files", "25 files"),
+        ("the one hundred files", "the 100 files"),
+    ],
+)
+def test_protects_english_pronoun_one_without_breaking_number_phrases(
+    text: str, expected: str
+) -> None:
+    assert NumberNormalizer().process(text) == expected

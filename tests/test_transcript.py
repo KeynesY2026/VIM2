@@ -56,7 +56,7 @@ def test_growing_preview_immediately_confirms_before_last_sentence() -> None:
 
     assert tracker.checkpoint.prefix == "第一句。第二句。"
     assert tracker.checkpoint.anchor == "第二句。"
-    assert tracker.checkpoint.frame_count == 176_000
+    assert tracker.checkpoint.frame_count == 160_000
 
 
 def test_text_without_sentence_ending_never_stabilizes() -> None:
@@ -149,3 +149,63 @@ def test_terminal_punctuation_run_is_part_of_full_anchor(
         "Earlier. " if prefix.startswith("Earlier") else "前句。"
     )
     assert merge_stable_tail(checkpoint, tail) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Python 3.12 is installed",
+        "Edit config.json before starting",
+        "Upgrade to v1.2 soon",
+        "Call a.b to inspect",
+    ],
+)
+def test_ascii_period_inside_tokens_does_not_split_sentences(text: str) -> None:
+    tracker = StablePrefixTracker()
+    for frame_count in (16_000, 32_000, 48_000):
+        tracker.observe(text, frame_count)
+
+    assert tracker.checkpoint is None
+
+
+def test_ascii_period_terminates_sentence_before_end_space_or_closing_punct() -> None:
+    tracker = StablePrefixTracker()
+    tracker.observe('Upgrade to v1.2 now. Open config.json.', 48_000)
+    assert tracker.checkpoint is not None
+    assert tracker.checkpoint.prefix == "Upgrade to v1.2 now."
+    assert tracker.checkpoint.anchor == "Upgrade to v1.2 now."
+
+    tracker_quoted = StablePrefixTracker()
+    tracker_quoted.observe('(See 3.12.) Next sentence.', 48_000)
+    assert tracker_quoted.checkpoint is not None
+    assert tracker_quoted.checkpoint.prefix == "(See 3.12."
+    assert tracker_quoted.checkpoint.anchor == "(See 3.12."
+
+
+def test_long_trailing_sentence_does_not_drift_checkpoint_frame_count() -> None:
+    tracker = StablePrefixTracker()
+
+    tracker.observe("第一句。第二句。第三句开始", 96_000)
+    assert tracker.checkpoint is not None
+    assert tracker.checkpoint.prefix == "第一句。"
+    assert tracker.checkpoint.frame_count == 96_000
+
+    # Long third sentence completes much later; "第一句。第二句。" keeps earliest frame 96_000
+    tracker.observe("第一句。第二句。第三句很长很长仍在继续", 200_000)
+    tracker.observe("第一句。第二句。第三句很长很长终于说完了。", 320_000)
+
+    assert tracker.checkpoint.prefix == "第一句。第二句。"
+    assert tracker.checkpoint.anchor == "第二句。"
+    assert tracker.checkpoint.frame_count == 96_000
+
+
+def test_unseen_confirmed_prefix_falls_back_to_previous_observation_frame() -> None:
+    tracker = StablePrefixTracker()
+
+    tracker.observe("第一句。第二句还没说完", 80_000)
+    tracker.observe("第一句。第二句。第三句。", 240_000)
+
+    assert tracker.checkpoint is not None
+    assert tracker.checkpoint.prefix == "第一句。第二句。"
+    assert tracker.checkpoint.anchor == "第二句。"
+    assert tracker.checkpoint.frame_count == 80_000
