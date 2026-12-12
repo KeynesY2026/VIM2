@@ -75,6 +75,37 @@ def test_qt_task_runner_surfaces_unexpected_worker_exception() -> None:
     assert isinstance(errors[0], KeyError)
 
 
+def test_qt_task_runner_logs_transcription_cancelled_at_debug_not_error(
+    caplog,
+) -> None:
+    import logging
+
+    from vim2.recognizer import TranscriptionCancelled
+
+    runner = QtTaskRunner()
+
+    def cancel() -> None:
+        raise TranscriptionCancelled("preview superseded")
+
+    with caplog.at_level(logging.DEBUG, logger="vim2.qt_runtime"):
+        results, errors = _run_until_callback(
+            lambda success, failure: runner.submit(cancel, success, failure)
+        )
+
+    assert results == []
+    assert len(errors) == 1
+    assert isinstance(errors[0], TranscriptionCancelled)
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ]
+    assert any(
+        record.levelno == logging.DEBUG and "cancelled" in record.message.lower()
+        for record in caplog.records
+    )
+
+
 def test_model_runtime_initializes_on_ui_thread_after_tray_is_visible() -> None:
     events: list[str] = []
 

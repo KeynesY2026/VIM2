@@ -34,7 +34,7 @@ from vim2.hotwords import HotwordRepository
 from vim2.paths import AppPaths
 from vim2.postprocessing import create_text_postprocessor
 from vim2.preflight import PreflightChecker
-from vim2.recognizer import QwenRecognizer
+from vim2.recognizer import QwenRecognizer, TranscriptionCancelled
 from vim2.session import VoiceSession
 from vim2.state import AppState, StateMachine
 from vim2.ui import DesktopView
@@ -60,6 +60,9 @@ class _Worker(QRunnable):
     def run(self) -> None:
         try:
             result = self.work()
+        except TranscriptionCancelled as exc:
+            logging.getLogger(__name__).debug("Background task cancelled")
+            self.signals.failed.emit(exc)
         except Exception as exc:
             logging.getLogger(__name__).exception("Background task failed")
             self.signals.failed.emit(exc)
@@ -239,13 +242,15 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         guard.close()
         return 1
 
+    view = DesktopView()
+    clipboard_owner = int(view.overlay.winId())
     machine = StateMachine()
     recognizer = QwenRecognizer(paths)
     media_devices = QMediaDevices(app)
     recorder = AudioRecorder(
         default_input_id=lambda: bytes(media_devices.defaultAudioInput().id())
     )
-    windows_api = NativeWindowsApi()
+    windows_api = NativeWindowsApi(clipboard_owner=clipboard_owner)
     foreground = ForegroundWindowTracker(windows_api.set_foreground_window)
     bridge = _HotkeyBridge()
     dispatcher = HotkeyDispatcher(
@@ -275,7 +280,6 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             normalize_numbers=settings.normalize_numbers
         ),
     )
-    view = DesktopView()
     runner = QtTaskRunner()
     hotword_editor = HotwordEditorProcess(paths.hotwords_file)
     controller = AppController(

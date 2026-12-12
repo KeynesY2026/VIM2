@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import time
 from ctypes import wintypes
 from typing import Callable, Protocol
@@ -26,6 +27,10 @@ GUI_INMENUMODE = 0x00000004
 GUI_SYSTEMMENUMODE = 0x00000008
 GUI_POPUPMENUMODE = 0x00000010
 CLIPBOARD_SYNC_DELAY_SECONDS = 0.3
+CLIPBOARD_RETRY_ATTEMPTS = 10
+CLIPBOARD_RETRY_DELAY_SECONDS = 0.02
+
+logger = logging.getLogger(__name__)
 
 
 class ClipboardPasteError(RuntimeError):
@@ -45,18 +50,56 @@ class WindowsApi(Protocol):
 
 
 class NativeWindowsApi:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        clipboard_owner: Callable[[], int | None] | int | None = None,
+        retry_attempts: int = CLIPBOARD_RETRY_ATTEMPTS,
+        retry_delay_seconds: float = CLIPBOARD_RETRY_DELAY_SECONDS,
+    ) -> None:
         self._user32 = user32()
         self._kernel32 = kernel32()
+        self._clipboard_owner = clipboard_owner
+        self._retry_attempts = max(1, retry_attempts)
+        self._retry_delay_seconds = retry_delay_seconds
+
+    def _resolve_clipboard_owner(self) -> int | None:
+        owner = (
+            self._clipboard_owner()
+            if callable(self._clipboard_owner)
+            else self._clipboard_owner
+        )
+        if not owner:
+            return None
+        if self._user32.IsWindow(owner):
+            return owner
+        return None
 
     def set_clipboard_text(self, text: str) -> None:
-        opened = False
-        for _ in range(10):
-            if self._user32.OpenClipboard(None):
-                opened = True
-                break
-            time.sleep(0.01)
-        if not opened:
+        encoded = text.encode("utf-16-le") + b"\0\0"
+        last_error: OSError | None = None
+        for attempt in range(self._retry_attempts):
+            owner = self._resolve_clipboard_owner()
+            try:
+                self._write_clipboard_once(encoded, owner)
+                return
+            except OSError as exc:
+                last_error = exc
+                if attempt + 1 < self._retry_attempts:
+                    logger.debug(
+                        "Clipboard write attempt %d/%d failed (%s); retrying",
+                        attempt + 1,
+                        self._retry_attempts,
+                        exc,
+                    )
+                    time.sleep(self._retry_delay_seconds)
+        assert last_error is not None
+        raise last_error
+
+    def _write_clipboard_once(
+        self, encoded: bytes, owner: int | None
+    ) -> None:
+        if not self._user32.OpenClipboard(owner):
             raise OSError(
                 ctypes.get_last_error(), "Cannot open the Windows clipboard"
             )
@@ -67,7 +110,6 @@ class NativeWindowsApi:
                 raise OSError(
                     ctypes.get_last_error(), "Cannot clear the Windows clipboard"
                 )
-            encoded = text.encode("utf-16-le") + b"\0\0"
             memory = self._kernel32.GlobalAlloc(GHND, len(encoded))
             if not memory:
                 raise MemoryError("Cannot allocate clipboard memory")

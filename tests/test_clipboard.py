@@ -2,6 +2,7 @@ import ctypes
 
 import pytest
 
+import vim2.clipboard as clipboard_module
 from vim2.clipboard import (
     ClipboardPasteError,
     NativeWindowsApi,
@@ -11,6 +12,7 @@ from vim2.clipboard import (
 )
 
 VIM2_INPUT_MARKER = 0x56494D32
+ERROR_CLIPBOARD_NOT_OPEN = 1418
 
 
 class FakeWindowsApi:
@@ -94,3 +96,173 @@ def test_generated_key_events_are_marked_as_vim2_input() -> None:
     event = NativeWindowsApi._key_event(VK_CONTROL, 0)
 
     assert event.ki.dwExtraInfo == VIM2_INPUT_MARKER
+
+
+class _FakeKernel32:
+    def __init__(self) -> None:
+        self._next_handle = 1
+        self.buffers: dict[int, ctypes.Array[ctypes.c_char]] = {}
+        self.allocated: list[int] = []
+        self.unlocked: list[int] = []
+        self.freed: list[int] = []
+
+    def GlobalAlloc(self, flags: int, size: int) -> int:
+        del flags
+        handle = self._next_handle
+        self._next_handle += 1
+        self.buffers[handle] = ctypes.create_string_buffer(size)
+        self.allocated.append(handle)
+        return handle
+
+    def GlobalLock(self, handle: int) -> int:
+        return ctypes.addressof(self.buffers[handle])
+
+    def GlobalUnlock(self, handle: int) -> int:
+        self.unlocked.append(handle)
+        return 1
+
+    def GlobalFree(self, handle: int) -> int:
+        self.freed.append(handle)
+        return 0
+
+
+class _FakeUser32:
+    def __init__(
+        self,
+        *,
+        valid_windows: set[int] | None = None,
+        open_results: list[tuple[int, int]] | None = None,
+        empty_results: list[tuple[int, int]] | None = None,
+        set_results: list[tuple[int, int]] | None = None,
+    ) -> None:
+        self.valid_windows = valid_windows or set()
+        self._open_results = list(open_results or [])
+        self._empty_results = list(empty_results or [])
+        self._set_results = list(set_results or [])
+        self.open_owners: list[int | None] = []
+        self.close_count = 0
+        self.set_handles: list[int] = []
+
+    def IsWindow(self, handle: int) -> int:
+        return 1 if handle in self.valid_windows else 0
+
+    def OpenClipboard(self, owner: int | None) -> int:
+        self.open_owners.append(owner)
+        if self._open_results:
+            ok, err = self._open_results.pop(0)
+            if not ok:
+                ctypes.set_last_error(err)
+            return ok
+        return 1
+
+    def EmptyClipboard(self) -> int:
+        if self._empty_results:
+            ok, err = self._empty_results.pop(0)
+            if not ok:
+                ctypes.set_last_error(err)
+            return ok
+        return 1
+
+    def SetClipboardData(self, fmt: int, handle: int) -> int:
+        del fmt
+        self.set_handles.append(handle)
+        if self._set_results:
+            ok, err = self._set_results.pop(0)
+            if not ok:
+                ctypes.set_last_error(err)
+                return 0
+            return handle
+        return handle
+
+    def CloseClipboard(self) -> int:
+        self.close_count += 1
+        return 1
+
+
+def test_native_clipboard_retries_error_1418_and_frees_failed_memory(
+    monkeypatch,
+) -> None:
+    fake_user32 = _FakeUser32(
+        valid_windows={0x1234},
+        set_results=[
+            (0, ERROR_CLIPBOARD_NOT_OPEN),
+            (0, ERROR_CLIPBOARD_NOT_OPEN),
+            (1, 0),
+        ],
+    )
+    fake_kernel32 = _FakeKernel32()
+    sleeps: list[float] = []
+    monkeypatch.setattr(clipboard_module, "user32", lambda: fake_user32)
+    monkeypatch.setattr(clipboard_module, "kernel32", lambda: fake_kernel32)
+    monkeypatch.setattr(clipboard_module.time, "sleep", sleeps.append)
+
+    api = NativeWindowsApi(
+        clipboard_owner=0x1234,
+        retry_attempts=5,
+        retry_delay_seconds=0.015,
+    )
+    api.set_clipboard_text("你好 VIM2")
+
+    assert fake_user32.open_owners == [0x1234, 0x1234, 0x1234]
+    assert fake_user32.close_count == 3
+    assert fake_kernel32.allocated == [1, 2, 3]
+    assert fake_kernel32.unlocked == [1, 2, 3]
+    assert fake_kernel32.freed == [1, 2]
+    assert fake_kernel32.buffers[3].raw == "你好 VIM2".encode("utf-16-le") + b"\0\0"
+    assert sleeps == [0.015, 0.015]
+
+
+def test_native_clipboard_retries_open_and_empty_without_closing_unopened(
+    monkeypatch,
+) -> None:
+    fake_user32 = _FakeUser32(
+        open_results=[(0, 5), (1, 0), (1, 0)],
+        empty_results=[(0, ERROR_CLIPBOARD_NOT_OPEN), (1, 0)],
+    )
+    fake_kernel32 = _FakeKernel32()
+    sleeps: list[float] = []
+    monkeypatch.setattr(clipboard_module, "user32", lambda: fake_user32)
+    monkeypatch.setattr(clipboard_module, "kernel32", lambda: fake_kernel32)
+    monkeypatch.setattr(clipboard_module.time, "sleep", sleeps.append)
+
+    api = NativeWindowsApi(
+        clipboard_owner=0x9999,
+        retry_attempts=5,
+        retry_delay_seconds=0.02,
+    )
+    api.set_clipboard_text("ok")
+
+    assert fake_user32.open_owners == [None, None, None]
+    assert fake_user32.close_count == 2
+    assert fake_kernel32.allocated == [1]
+    assert fake_kernel32.freed == []
+    assert sleeps == [0.02, 0.02]
+
+
+def test_native_clipboard_exhausts_retries_and_cleans_up_every_attempt(
+    monkeypatch,
+) -> None:
+    fake_user32 = _FakeUser32(
+        set_results=[(0, ERROR_CLIPBOARD_NOT_OPEN)] * 3,
+    )
+    fake_kernel32 = _FakeKernel32()
+    sleeps: list[float] = []
+    monkeypatch.setattr(clipboard_module, "user32", lambda: fake_user32)
+    monkeypatch.setattr(clipboard_module, "kernel32", lambda: fake_kernel32)
+    monkeypatch.setattr(clipboard_module.time, "sleep", sleeps.append)
+
+    api = NativeWindowsApi(retry_attempts=3, retry_delay_seconds=0.02)
+    paster = WindowsClipboardPaster(
+        api, wait_until_hotkey_released=lambda: None
+    )
+
+    with pytest.raises(
+        ClipboardPasteError, match="Cannot write recognized text"
+    ) as exc_info:
+        paster.paste("failed text", target_window=123)
+
+    assert "1418" in str(exc_info.value)
+    assert fake_user32.close_count == 3
+    assert fake_kernel32.allocated == [1, 2, 3]
+    assert fake_kernel32.freed == [1, 2, 3]
+    assert sleeps == [0.02, 0.02]
