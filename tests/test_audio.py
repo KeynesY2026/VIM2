@@ -104,7 +104,7 @@ def test_each_recording_uses_current_default_input_device(tmp_path: Path) -> Non
     recorder.start()
 
     assert backend.stream is not None
-    assert backend.stream.kwargs["device"] is None
+    assert backend.stream.kwargs["device"] == 0
     assert backend.stream.kwargs["samplerate"] == 16_000
     assert backend.stream.kwargs["channels"] == 1
     assert backend.stream.kwargs["latency"] == "high"
@@ -150,8 +150,9 @@ def test_choices_only_include_connected_wasapi_inputs(monkeypatch) -> None:
     assert [device.name for device in devices if device.is_default] == ["Mic A"]
     recorder.start()
     assert recorder.current_input.name == "Mic A"
-    assert recorder.current_input.host_api == "MME"
-    assert backend.stream.kwargs["device"] is None
+    assert recorder.current_input.host_api == "Windows WASAPI"
+    assert backend.stream.kwargs["device"] == 0
+    assert backend.stream.kwargs["extra_settings"] == {"auto_convert": True}
     assert recorder.input_devices() == devices
     recorder.stop()
     recorder.select_input(devices[1])
@@ -191,6 +192,25 @@ def test_missing_system_default_does_not_mark_an_arbitrary_input() -> None:
     assert not any(device.is_default for device in recorder.input_devices())
 
 
+def test_missing_wasapi_default_does_not_fall_back_to_legacy_input() -> None:
+    backend = ReloadableSoundDevice()
+    backend.devices.append(
+        {"name": "Legacy Mic", "hostapi": 1, "max_input_channels": 1}
+    )
+    backend.default_index = 3
+    backend.query_hostapis = lambda: [
+        {"name": "Windows WASAPI", "default_input_device": -1},
+        {"name": "MME", "default_input_device": 3},
+    ]
+    recorder = AudioRecorder(sounddevice=backend)
+
+    with pytest.raises(RuntimeError, match="default microphone"):
+        recorder.start()
+
+    assert backend.stream is None
+    assert recorder.current_input is None
+
+
 def test_default_change_refreshes_even_when_old_microphone_still_opens() -> None:
     backend = ReloadableSoundDevice()
     default_id = [b"a"]
@@ -228,7 +248,7 @@ def test_manual_selection_survives_recordings_but_not_system_default_change() ->
 
     default_id[0] = b"new-default"
     recorder.start()
-    assert backend.stream.kwargs["device"] is None
+    assert backend.stream.kwargs["device"] == 0
     assert recorder.follows_default
     assert recorder.current_input.name == "Mic A"
     recorder.cancel()
@@ -322,13 +342,13 @@ def test_follow_default_and_new_recorder_do_not_keep_manual_selection() -> None:
     recorder.select_input(recorder.input_devices()[1])
     recorder.select_input(None)
     recorder.start()
-    assert backend.stream.kwargs["device"] is None
+    assert backend.stream.kwargs["device"] == 0
     recorder.stop()
     recorder.select_input(recorder.input_devices()[1])
 
     fresh_recorder = AudioRecorder(sounddevice=backend)
     fresh_recorder.start()
-    assert backend.stream.kwargs["device"] is None
+    assert backend.stream.kwargs["device"] == 0
     fresh_recorder.cancel()
 
 
@@ -440,7 +460,10 @@ def test_stop_returns_audio_in_memory_without_creating_wav(
 
 def test_input_overflow_is_preserved_as_warning_without_losing_audio(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(logging.getLogger("vim2"), "propagate", True)
     backend = FakeSoundDevice()
     recorder = AudioRecorder(sounddevice=backend)
     recorder.start()
@@ -448,12 +471,16 @@ def test_input_overflow_is_preserved_as_warning_without_losing_audio(
     callback = backend.stream.kwargs["callback"]
     callback(np.zeros((1, 1), dtype=np.float32), 1, None, "input overflow")
 
-    artifact = recorder.stop()
+    with caplog.at_level(logging.WARNING):
+        artifact = recorder.stop()
 
     np.testing.assert_array_equal(
         artifact.samples, np.zeros(1, dtype=np.float32)
     )
     assert artifact.warnings == ("input overflow",)
+    assert "input overflow" in caplog.text
+    assert "Windows WASAPI" in caplog.text
+    assert "Mic A" in caplog.text
 
 
 def test_seal_stops_stream_and_rejects_later_audio_callbacks(

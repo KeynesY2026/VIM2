@@ -121,11 +121,17 @@ class AudioRecorder:
     def _resolve_input(self) -> InputDevice:
         self._read_inputs()
         if self._selected_input is None:
-            device = self._sounddevice.query_devices(kind="input")
-            apis = self._sounddevice.query_hostapis()
-            key = (apis[device["hostapi"]]["name"], device["name"])
-        else:
-            key = self._selected_input.key
+            defaults = [
+                device for device in self.input_devices_cached
+                if device.is_default
+            ]
+            if len(defaults) != 1:
+                raise RuntimeError(
+                    "The Windows WASAPI default microphone is unavailable "
+                    "or ambiguous; select an input device from the tray menu"
+                )
+            return defaults[0]
+        key = self._selected_input.key
         matches = [device for device in self._inputs if device.key == key]
         if not matches or (self._selected_input is not None and len(matches) != 1):
             raise RuntimeError(
@@ -231,7 +237,7 @@ class AudioRecorder:
             else None
         )
         stream = self._sounddevice.InputStream(
-            device=None if self.follows_default else device.index,
+            device=device.index,
             samplerate=self._sample_rate,
             channels=1,
             dtype="float32",
@@ -246,6 +252,14 @@ class AudioRecorder:
             stream.close()
             raise
         self._current_input = device
+        logger.info(
+            "Recording started: device=%s index=%d host_api=%s "
+            "sample_rate=%d latency=high",
+            device.name,
+            device.index,
+            device.host_api,
+            self._sample_rate,
+        )
         return stream
 
     def _reload_devices(self) -> None:
@@ -322,6 +336,17 @@ class AudioRecorder:
             self._sealed = False
 
         samples = self._join_chunks(chunks)
+        if warnings:
+            device = self._current_input
+            logger.warning(
+                "Recording audio warnings: device=%s host_api=%s "
+                "frames=%d warning_count=%d statuses=%s",
+                device.name if device is not None else None,
+                device.host_api if device is not None else None,
+                len(samples),
+                len(warnings),
+                "; ".join(dict.fromkeys(warnings)),
+            )
         return AudioArtifact(samples, self._sample_rate, warnings)
 
     def snapshot(self, max_seconds: int | None = None) -> AudioArtifact:
