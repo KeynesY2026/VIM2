@@ -65,14 +65,22 @@ python -m vim2 --check
 ### 统一流式精修架构说明（CPU / GPU 共用核心逻辑）
 - **模块化引擎解耦**：Pass 1（`StreamingPreviewEngine`，CPU 轻量流式预览 + Silero VAD）与 Pass 2（`SegmentRefinementEngine` 接口：`SherpaCpuQwenEngine` / `FunAsrGpuEngine`）彻底拆锁、独立运行；CPU 模式自动为 Pass 1 分配 1 线程并保留余核给 Pass 2，GPU 模式为 Pass 1 分配 2 线程。
 - **柔和分句与三层预览**：按 `64ms` 子块推进，以 `550ms` 自然停顿为主切点、强句末标点（`。！？.!?`，伴随 ≥160ms 停顿）与 `15–18s` 谷底为辅；`600ms` 段首预留且首句锚定帧 `0`，防止短句开头漏字。悬浮条实时呈现 **已精修定稿（白色）+ 已闭合待精修（浅灰）+ 当前流式预览（斜体灰）**；停录时仅补算最后一段尾句，合并后统一走数字规范化与中英混排空格处理，一次性安全粘贴（绝不盲发退格）。
-- **无上限与内存控制**：CPU 与 GPU 模式均不启动 300 秒停录定时器，每句定稿后自动释放早期内存 PCM；录音音频与定稿文本全程仅留在内存中，不自动写盘（仅 `runtime/vim2.log` 写运行日志）。
-- **轻声兜底**：若停录时存在 VAD 未覆盖的尾段音频，自动按 64ms 子窗 RMS（`>= 0.004`）过滤底噪并对有效语音切分送入 Pass 2 兜底识别，避免静默丢失短句。
+- **无上限与内存控制**：CPU 与 GPU 模式均不启动 300 秒停录定时器，每句定稿后自动释放早期内存 PCM；录音音频全程仅留在内存中，不自动写盘（运行日志写入 `runtime/vim2.log`；开启本地文字润色时，日志会同步记录润色前后的原文与结果以便本机核对，`runtime/` 已被 `.gitignore` 排除，不会提交到 Git）。
+- **尾音保护与轻声兜底**：按下停录热键后继续缓冲 `200ms` 尾音再关闭音频流，避免 WASAPI 驱动缓冲截断句尾字；若停录时存在 VAD 未覆盖的尾段音频，按 64ms 子窗 RMS（常规尾段 `>= 0.0012`，整段尚无识别结果的零输出兜底复查 `>= 0.0005`）送入 Pass 2 识别，并自动过滤 `Fun-ASR-Nano` 静音标记（`/sil`）。
+
+### 本地大模型文字润色（可选 Pass 3）
+
+在语音识别定稿后、粘贴到光标前，可开启本地小模型后处理，自动修正同音错别字、口误重复与标点，并在包含多要点或步骤时整理为分段或编号/要点列表的结构化排版；内置防误删（长度下限 75%）、防回答问句（核心字符重合度 ≥ 55% + 对话前缀拦截）与超时回退护栏，异常时静默回退至原始识别结果，绝不丢字。
+
+- **单一模型文件，CPU / GPU 共用**：将 `Qwen3-1.7B-Q4_K_M.gguf`（约 1.06 GB；4GB 显存下自动限制卸载层数以与 `Fun-ASR-Nano 2512` 共存）放入 `.models\llm-polish\`，本地推理程序 `llama-server.exe`（及对应 DLL）放入 `runtime\llama\`（详细下载步骤见 [INSTALLATION.md](INSTALLATION.md) 第 6 节 C；若需要 GPU 加速，需保留 `ggml-cuda.dll` 及 CUDA 运行时 DLL）。
+- **托盘即时切换与统一悬浮反馈**：右键托盘“文字润色”菜单可随时切换运行方式（`关闭` / `CPU` / `GPU`），仅后台重启 `llama-server` 子进程，无需重启 VIM2 或重新加载语音识别模型；加载、切换及每次润色结果均统一通过屏幕正下方悬浮条展示（结果停留 1 秒后淡出，随时按录音热键立即打断）；本地 `127.0.0.1` 请求自动绕过系统代理。
+- **热词联动**：自动读取 `config/hotwords.txt` 注入润色提示词，强化人名、产品名和术语拼写。
 
 ## 热词与配置
 
 在 `config/hotwords.txt` 中每行填写一个人名、产品名或专业术语。通过托盘的“打开热词文件”使用记事本编辑；关闭记事本进程后，VIM2 会自动检测修改时间并刷新热词，也可通过托盘“重新加载热词”手动刷新。GPU 模式使用 `Fun-ASR-Nano-2512` 原生中文热词上下文 Prompt 注入词条；CPU 模式沿用 `sherpa-onnx` 热词配置。
 
-- `config/settings.json`：模型、实时预览设置与数字后处理开关 `normalize_numbers`（`max_recording_seconds` 允许 `0` 或 `1–300`，统一流式模式下默认不限时长）。
+- `config/settings.json`：模型、实时预览设置、数字后处理开关 `normalize_numbers` 与文字润色配置 `polish_device`（`off` / `cpu` / `gpu`）、`polish_model`（`qwen3-1.7b-q4`）、`polish_timeout_ms`（`max_recording_seconds` 允许 `0` 或 `1–300`，统一流式模式下默认不限时长）。
 - `config/hotkey.conf`：全局热键，默认是 `RightAlt`。
 - `config/hotwords.txt`：一行一个热词或短语。
 

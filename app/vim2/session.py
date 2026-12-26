@@ -812,7 +812,14 @@ class VoiceSession:
             from vim2.two_pass import SegmentSpan
 
             base = getattr(self._recorder, "base_frame", 0)
-            uncovered_start = max(base, self._segment_store.last_covered_frame())
+            last_covered = self._segment_store.last_covered_frame()
+            uncovered_start = max(base, last_covered)
+            no_segments_yet = last_covered <= base
+            rms_threshold = (
+                0.0005
+                if no_segments_yet and (end_frame - base) >= 4_800
+                else 0.0012
+            )
             if end_frame > uncovered_start:
                 chunk_frames = 16_000 * 18
                 read_range = getattr(self._recorder, "read_range", None)
@@ -823,7 +830,9 @@ class VoiceSession:
                     if callable(read_range):
                         probe = read_range(seg_start, seg_end)
                         has_signal = self._has_speech_energy(
-                            probe.samples, probe.sample_rate
+                            probe.samples,
+                            probe.sample_rate,
+                            rms_threshold=rms_threshold,
                         )
                         self._recorder.discard(probe)
                         if not has_signal:
@@ -873,9 +882,19 @@ class VoiceSession:
             raise FinalRecognitionError(message)
 
         text = self._segment_store.finalized_text()
-        logging.getLogger(__name__).info(
-            "Two-pass finalized: frames=%d chars=%d", end_frame, len(text)
-        )
+        if not text and artifact.samples.size > 0:
+            peak_rms = self._peak_window_rms(
+                artifact.samples, artifact.sample_rate
+            )
+            logging.getLogger(__name__).info(
+                "Two-pass finalized: frames=%d chars=0 peak_rms=%.5f",
+                end_frame,
+                peak_rms,
+            )
+        else:
+            logging.getLogger(__name__).info(
+                "Two-pass finalized: frames=%d chars=%d", end_frame, len(text)
+            )
         self._pending_audio = artifact
         result = self._complete(text, manage_state=manage_state)
         self._segment_store.cleanup_draft(self._two_pass_session_id)
@@ -926,12 +945,18 @@ class VoiceSession:
         self._two_pass_active = False
 
     @staticmethod
-    def _has_speech_energy(samples, sample_rate: int, *, rms_threshold: float = 0.004) -> bool:
+    def _peak_window_rms(samples, sample_rate: int) -> float:
         if samples.size == 0:
-            return False
+            return 0.0
         win = max(1, int(sample_rate * 0.064))
+        peak = 0.0
         for start in range(0, samples.size, win):
             chunk = samples[start : start + win].astype("float64")
-            if float((chunk * chunk).mean() ** 0.5) >= rms_threshold:
-                return True
-        return False
+            rms = float((chunk * chunk).mean() ** 0.5)
+            if rms > peak:
+                peak = rms
+        return peak
+
+    @staticmethod
+    def _has_speech_energy(samples, sample_rate: int, *, rms_threshold: float = 0.004) -> bool:
+        return VoiceSession._peak_window_rms(samples, sample_rate) >= rms_threshold

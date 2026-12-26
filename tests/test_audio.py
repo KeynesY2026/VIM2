@@ -504,6 +504,29 @@ def test_seal_stops_stream_and_rejects_later_audio_callbacks(
     assert list(tmp_path.iterdir()) == []
 
 
+def test_seal_drains_trailing_audio_callbacks_before_stopping_stream() -> None:
+    import threading
+    import time
+
+    backend = FakeSoundDevice()
+    recorder = AudioRecorder(sounddevice=backend, tail_drain_seconds=0.05)
+    recorder.start()
+    assert backend.stream is not None
+    callback = backend.stream.kwargs["callback"]
+    callback(np.array([[0.1]], dtype=np.float32), 1, None, None)
+
+    seal_thread = threading.Thread(target=recorder.seal)
+    seal_thread.start()
+    time.sleep(0.01)
+    callback(np.array([[0.5]], dtype=np.float32), 1, None, None)
+    seal_thread.join(timeout=2.0)
+
+    artifact = recorder.stop()
+    np.testing.assert_array_equal(
+        artifact.samples, np.array([0.1, 0.5], dtype=np.float32)
+    )
+
+
 def test_seal_closes_stream_when_stopping_fails() -> None:
     backend = FakeSoundDevice()
     recorder = AudioRecorder(sounddevice=backend)

@@ -6,12 +6,24 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from vim2.models import ModelId
+from vim2.polish import (
+    DEFAULT_POLISH_DEVICE,
+    DEFAULT_POLISH_MODEL,
+    DEFAULT_POLISH_TIMEOUT_MS,
+    MAX_POLISH_TIMEOUT_MS,
+    MIN_POLISH_TIMEOUT_MS,
+    PolishDevice,
+    PolishModelId,
+)
 
 logger = logging.getLogger(__name__)
 
 _LEGACY_MODEL_IDS = {
     "qwen3-asr-0.6b-fp16": ModelId.GPU,
     "qwen3-asr-1.7b-int8": ModelId.GPU,
+}
+_LEGACY_POLISH_MODEL_IDS = {
+    "qwen3-0.6b-q4": PolishModelId.QWEN3_1_7B,
 }
 
 DEFAULT_HOTKEY = "RightAlt"
@@ -35,6 +47,9 @@ class Settings:
     preview_window_seconds: int = DEFAULT_PREVIEW_WINDOW_SECONDS
     tail_overlap_seconds: int = DEFAULT_TAIL_OVERLAP_SECONDS
     normalize_numbers: bool = True
+    polish_device: PolishDevice = DEFAULT_POLISH_DEVICE
+    polish_model: PolishModelId = DEFAULT_POLISH_MODEL
+    polish_timeout_ms: int = DEFAULT_POLISH_TIMEOUT_MS
 
 
 class SettingsRepository:
@@ -120,6 +135,48 @@ class SettingsRepository:
         if not isinstance(normalize_numbers, bool):
             raise ValueError("normalize_numbers must be a boolean")
 
+        raw_polish_device = values.get("polish_device", DEFAULT_POLISH_DEVICE)
+        try:
+            polish_device = PolishDevice(raw_polish_device)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid polish_device: {raw_polish_device!r}"
+            ) from exc
+
+        raw_polish_model = values.get("polish_model", DEFAULT_POLISH_MODEL)
+        if (
+            isinstance(raw_polish_model, str)
+            and raw_polish_model in _LEGACY_POLISH_MODEL_IDS
+        ):
+            polish_model = _LEGACY_POLISH_MODEL_IDS[raw_polish_model]
+            logger.info(
+                "Migrated legacy polish model %s to %s",
+                raw_polish_model,
+                polish_model.value,
+            )
+        else:
+            try:
+                polish_model = PolishModelId(raw_polish_model)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid polish_model: {raw_polish_model!r}"
+                ) from exc
+
+        polish_timeout_ms = values.get(
+            "polish_timeout_ms", DEFAULT_POLISH_TIMEOUT_MS
+        )
+        if (
+            not isinstance(polish_timeout_ms, int)
+            or isinstance(polish_timeout_ms, bool)
+            or not MIN_POLISH_TIMEOUT_MS
+            <= polish_timeout_ms
+            <= MAX_POLISH_TIMEOUT_MS
+        ):
+            raise ValueError(
+                f"polish_timeout_ms must be an integer from {MIN_POLISH_TIMEOUT_MS} "
+                f"through {MAX_POLISH_TIMEOUT_MS}"
+            )
+
         hotkey = DEFAULT_HOTKEY
         if self._hotkey_path.is_file():
             hotkey = self._hotkey_path.read_text(encoding="utf-8").strip()
@@ -134,6 +191,9 @@ class SettingsRepository:
             preview_window_seconds=preview_window_seconds,
             tail_overlap_seconds=tail_overlap_seconds,
             normalize_numbers=normalize_numbers,
+            polish_device=polish_device,
+            polish_model=polish_model,
+            polish_timeout_ms=polish_timeout_ms,
         )
 
     def save(self, settings: Settings) -> None:
@@ -141,6 +201,8 @@ class SettingsRepository:
         settings_values = asdict(settings)
         settings_values.pop("hotkey")
         settings_values["selected_model"] = settings.selected_model.value
+        settings_values["polish_device"] = settings.polish_device.value
+        settings_values["polish_model"] = settings.polish_model.value
         self._write_atomic(
             self._settings_path,
             json.dumps(
@@ -154,6 +216,21 @@ class SettingsRepository:
         self._write_atomic(self._hotkey_path, f"{settings.hotkey}\n")
 
     def save_selected_model(self, model_id: ModelId) -> None:
+        self._update_settings({"selected_model": model_id.value})
+
+    def save_polish_settings(
+        self,
+        polish_device: PolishDevice,
+        polish_model: PolishModelId,
+    ) -> None:
+        self._update_settings(
+            {
+                "polish_device": polish_device.value,
+                "polish_model": polish_model.value,
+            }
+        )
+
+    def _update_settings(self, updates: dict[str, object]) -> None:
         settings_path = (
             self._local_settings_path
             if self._local_settings_path.is_file()
@@ -165,7 +242,7 @@ class SettingsRepository:
             settings_values = json.loads(
                 settings_path.read_text(encoding="utf-8")
             )
-        settings_values["selected_model"] = model_id.value
+        settings_values.update(updates)
         self._write_atomic(
             settings_path,
             json.dumps(

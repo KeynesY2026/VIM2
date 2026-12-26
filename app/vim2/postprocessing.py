@@ -21,9 +21,13 @@ class TextPostProcessingPipeline:
 
 
 def create_text_postprocessor(
-    *, normalize_numbers: bool,
+    *,
+    normalize_numbers: bool,
+    polisher: TextPostProcessor | None = None,
 ) -> TextPostProcessingPipeline:
     processors: list[TextPostProcessor] = []
+    if polisher is not None:
+        processors.append(polisher)
     if normalize_numbers:
         from vim2.number_normalizer import NumberNormalizer
 

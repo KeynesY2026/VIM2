@@ -10,6 +10,10 @@ from vim2.config import Settings
 from vim2.hotwords import HotwordSnapshot
 from vim2.models import MODEL_SPECS, ModelId
 from vim2.paths import AppPaths
+from vim2.polish import (
+    PolishDevice,
+    PolishModelId,
+)
 from vim2.preflight import PreflightChecker, PreflightResult
 from vim2.recognizer import TranscriptionCancelled
 from vim2.session import FinalRecognitionError, VoiceSession
@@ -36,6 +40,25 @@ class ModelLifecycle(Protocol):
     def unload(self) -> None: ...
 
     def reload_hotwords(self) -> HotwordSnapshot: ...
+
+
+class PolishServerLifecycle(Protocol):
+    @property
+    def device(self) -> PolishDevice: ...
+
+    @property
+    def model_id(self) -> PolishModelId: ...
+
+    @property
+    def is_running(self) -> bool: ...
+
+    def configure(
+        self,
+        device: PolishDevice,
+        model_id: PolishModelId,
+    ) -> None: ...
+
+    def stop(self) -> None: ...
 
 
 class ControllerView(Protocol):
@@ -87,6 +110,7 @@ class AppController:
         restart_application: Callable[[], None] = lambda: None,
         open_hotwords_file: Callable[[], bool] = lambda: False,
         preflight_check: Callable[[ModelId], PreflightResult] | None = None,
+        polish_server: PolishServerLifecycle | None = None,
     ) -> None:
         self._machine = machine
         self._settings = settings
@@ -98,6 +122,7 @@ class AppController:
         self._foreground_window = foreground_window
         self._restart_application = restart_application
         self._open_hotwords_file = open_hotwords_file
+        self._polish_server = polish_server
         if preflight_check is not None:
             self._preflight_check: Callable[[ModelId], PreflightResult] | None = (
                 preflight_check
@@ -131,6 +156,14 @@ class AppController:
         return self._settings.selected_model
 
     @property
+    def polish_device(self) -> PolishDevice:
+        return self._settings.polish_device
+
+    @property
+    def polish_model(self) -> PolishModelId:
+        return self._settings.polish_model
+
+    @property
     def last_export_error(self) -> str | None:
         return self._last_export_error
 
@@ -151,6 +184,16 @@ class AppController:
             return
         self._machine.transition_to(AppState.READY)
         self._render()
+        if (
+            self._polish_server is not None
+            and self._settings.polish_device is not PolishDevice.OFF
+        ):
+            self._apply_polish_configuration(
+                self._settings.polish_device,
+                self._settings.polish_model,
+                persist=False,
+                startup=True,
+            )
 
     def _on_startup_error(self, error: Exception) -> None:
         self._operation_busy = False
@@ -557,6 +600,111 @@ class AppController:
         self._render()
         self._view.show_error(f"模型切换失败：{error}")
 
+    def set_polish_device(self, device: PolishDevice) -> None:
+        if (
+            self._shutting_down
+            or self.state is not AppState.READY
+            or self._operation_busy
+            or device is self.polish_device
+        ):
+            return
+        if self._polish_server is None:
+            self._settings = replace(self._settings, polish_device=device)
+            self._save_polish_settings()
+            self._render_polish()
+            return
+        self._apply_polish_configuration(
+            device, self.polish_model, persist=True, startup=False
+        )
+
+    def _apply_polish_configuration(
+        self,
+        device: PolishDevice,
+        model_id: PolishModelId,
+        *,
+        persist: bool,
+        startup: bool,
+    ) -> None:
+        assert self._polish_server is not None
+        self._operation_busy = True
+        show_loading = getattr(self._view, "show_polish_loading", None)
+        if show_loading is not None:
+            show_loading(device, model_id, switching=not startup)
+        self._runner.submit(
+            lambda: self._polish_server.configure(device, model_id),
+            lambda result: self._on_polish_configured(
+                device, model_id, persist=persist, startup=startup
+            ),
+            lambda error: self._on_polish_configure_error(
+                device, model_id, error, startup=startup
+            ),
+        )
+
+    def _on_polish_configured(
+        self,
+        device: PolishDevice,
+        model_id: PolishModelId,
+        *,
+        persist: bool,
+        startup: bool,
+    ) -> None:
+        del startup
+        self._operation_busy = False
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
+        self._settings = replace(
+            self._settings,
+            polish_device=device,
+            polish_model=model_id,
+        )
+        if persist:
+            self._save_polish_settings()
+        self._render_polish()
+        show_ready = getattr(self._view, "show_polish_ready", None)
+        if show_ready is not None:
+            show_ready(device, model_id)
+        self._reload_pending_hotwords()
+
+    def _on_polish_configure_error(
+        self,
+        device: PolishDevice,
+        model_id: PolishModelId,
+        error: Exception,
+        *,
+        startup: bool,
+    ) -> None:
+        del model_id
+        self._operation_busy = False
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
+        if self._polish_server is not None and not self._polish_server.is_running:
+            self._settings = replace(
+                self._settings, polish_device=PolishDevice.OFF
+            )
+        self._render_polish()
+        hide_loading = getattr(self._view, "hide_polish_loading", None)
+        if hide_loading is not None:
+            hide_loading()
+        if startup:
+            self._view.show_warning(
+                f"本地文字润色（{device.value.upper()}）未启动，已暂时关闭：{error}"
+            )
+        else:
+            self._view.show_error(f"切换文字润色失败：{error}")
+        self._reload_pending_hotwords()
+
+    def _save_polish_settings(self) -> None:
+        save_fn = getattr(
+            self._settings_repository, "save_polish_settings", None
+        )
+        if save_fn is not None:
+            save_fn(self.polish_device, self.polish_model)
+
+    def _render_polish(self) -> None:
+        render_fn = getattr(self._view, "render_polish", None)
+        if render_fn is not None:
+            render_fn(self.polish_device, self.polish_model)
+
     def begin_shutdown(self) -> None:
         self._shutting_down = True
         self._preview_pending = False
@@ -572,6 +720,8 @@ class AppController:
     def finish_shutdown(self) -> None:
         self._shutting_down = True
         self._session.finish_shutdown()
+        if self._polish_server is not None:
+            self._polish_server.stop()
         self._recognizer.unload()
         if self.state is not AppState.EXITING:
             self._machine.transition_to(AppState.EXITING)
@@ -582,4 +732,5 @@ class AppController:
 
     def _render(self) -> None:
         self._view.render_state(self.state, self.selected_model)
+        self._render_polish()
         self._reload_pending_hotwords()

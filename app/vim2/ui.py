@@ -14,7 +14,6 @@ from PySide6.QtCore import (
     QEasingCurve,
     QPoint,
     QPropertyAnimation,
-    QRect,
     QRectF,
     Qt,
     QTimer,
@@ -36,6 +35,14 @@ from PySide6.QtWidgets import (
 
 from vim2.audio import AudioRecorder, InputDevice
 from vim2.models import MODEL_SPECS, ModelId
+from vim2.polish import (
+    DEFAULT_POLISH_DEVICE,
+    DEFAULT_POLISH_MODEL,
+    POLISH_MODEL_SPECS,
+    PolishDevice,
+    PolishModelId,
+    PolishOutcome,
+)
 from vim2.state import AppState
 from vim2.win32 import user32
 
@@ -260,13 +267,19 @@ class VoiceOverlay(QWidget):
         if not self._pulse_timer.isActive():
             self._pulse_timer.start()
 
-    def set_message(self, title: str, detail: str = "") -> None:
+    def set_message(
+        self,
+        title: str,
+        detail: str = "",
+        *,
+        dot_color: QColor | None = None,
+    ) -> None:
         self.current_preview = detail
         self._plain_preview = self._tail(detail)
         self._status.setText(title)
         self._preview.setTextFormat(Qt.TextFormat.PlainText)
         self._preview.setText(self._plain_preview)
-        self._dot.set_color(QColor(230, 180, 30))
+        self._dot.set_color(dot_color or QColor(230, 180, 30))
         self._pulse_timer.stop()
         self._dot.set_pulse_opacity(1.0)
         self._resize_to_content()
@@ -428,9 +441,15 @@ class DesktopView:
         self.status_action = QAction("VIM2：启动中")
         self.status_action.setEnabled(False)
         self.model_menu = self.menu.addMenu("模型：待加载")
+        self.polish_menu = self.menu.addMenu("文字润色：关闭")
         self.microphone_menu = self.menu.addMenu("麦克风：待检测")
         self._recorder: AudioRecorder | None = None
         self._microphone_selection_enabled = False
+        self._polish_gpu_availability_provider: (
+            Callable[[], bool] | None
+        ) = None
+        self._rendered_polish_device = DEFAULT_POLISH_DEVICE
+        self._rendered_polish_model = DEFAULT_POLISH_MODEL
         self.cpu_model_action = QAction(
             "CPU：Qwen3-ASR 0.6B INT8", self.model_menu
         )
@@ -442,6 +461,16 @@ class DesktopView:
             self.gpu_model_action,
         ):
             action.setCheckable(True)
+        self.polish_off_action = QAction("关闭", self.polish_menu)
+        self.polish_cpu_action = QAction("CPU", self.polish_menu)
+        self.polish_gpu_action = QAction("GPU", self.polish_menu)
+        for action in (
+            self.polish_off_action,
+            self.polish_cpu_action,
+            self.polish_gpu_action,
+        ):
+            action.setCheckable(True)
+        self.polish_off_action.setChecked(True)
         self.open_hotwords_action = QAction("打开热词文件")
         self.reload_hotwords_action = QAction("重新加载热词")
         self.about_action = QAction("关于")
@@ -452,6 +481,9 @@ class DesktopView:
         self.model_menu.addAction(self.cpu_model_action)
         self.model_menu.addSeparator()
         self.model_menu.addAction(self.gpu_model_action)
+        self.polish_menu.addAction(self.polish_off_action)
+        self.polish_menu.addAction(self.polish_cpu_action)
+        self.polish_menu.addAction(self.polish_gpu_action)
         self.menu.addSeparator()
         self.menu.addAction(self.open_hotwords_action)
         self.menu.addAction(self.reload_hotwords_action)
@@ -483,6 +515,13 @@ class DesktopView:
         self._error_hide_timer.setSingleShot(True)
         self._error_hide_timer.setInterval(10_000)
         self._error_hide_timer.timeout.connect(self.overlay.fade_out)
+        self._polish_feedback_pending = False
+        self._polish_feedback_timer = QTimer()
+        self._polish_feedback_timer.setSingleShot(True)
+        self._polish_feedback_timer.setInterval(1_000)
+        self._polish_feedback_timer.timeout.connect(
+            self._finish_polish_feedback
+        )
 
     def bind(
         self,
@@ -499,6 +538,15 @@ class DesktopView:
         )
         self.gpu_model_action.triggered.connect(
             lambda: controller.switch_model(ModelId.GPU)
+        )
+        self.polish_off_action.triggered.connect(
+            lambda: controller.set_polish_device(PolishDevice.OFF)
+        )
+        self.polish_cpu_action.triggered.connect(
+            lambda: controller.set_polish_device(PolishDevice.CPU)
+        )
+        self.polish_gpu_action.triggered.connect(
+            lambda: controller.set_polish_device(PolishDevice.GPU)
         )
         self.open_hotwords_action.triggered.connect(
             controller.open_hotwords_file
@@ -523,6 +571,144 @@ class DesktopView:
     def bind_microphones(self, recorder: AudioRecorder) -> None:
         self._recorder = recorder
         self.menu.aboutToShow.connect(self._refresh_microphones)
+
+    def bind_polish_availability(
+        self,
+        provider: Callable[[], bool],
+    ) -> None:
+        self._polish_gpu_availability_provider = provider
+        self.menu.aboutToShow.connect(self._refresh_polish_menu)
+
+    def _refresh_polish_menu(self) -> None:
+        self.render_polish(
+            self._rendered_polish_device,
+            self._rendered_polish_model,
+        )
+
+    def render_polish(
+        self,
+        device: PolishDevice,
+        model_id: PolishModelId,
+    ) -> None:
+        self._rendered_polish_device = device
+        self._rendered_polish_model = model_id
+        gpu_available = (
+            self._polish_gpu_availability_provider()
+            if self._polish_gpu_availability_provider is not None
+            else True
+        )
+
+        spec = POLISH_MODEL_SPECS[model_id]
+        if device is PolishDevice.OFF:
+            self.polish_menu.setTitle("文字润色：关闭")
+        else:
+            short_name = spec.display_name.split("（", 1)[0]
+            self.polish_menu.setTitle(
+                f"文字润色：{device.value.upper()} · {short_name}"
+            )
+
+        can_switch = (
+            self._rendered_state is AppState.READY
+            or self._rendered_state is None
+        )
+        self.polish_off_action.setChecked(device is PolishDevice.OFF)
+        self.polish_cpu_action.setChecked(device is PolishDevice.CPU)
+        self.polish_gpu_action.setChecked(device is PolishDevice.GPU)
+        self.polish_off_action.setEnabled(can_switch)
+        self.polish_cpu_action.setEnabled(can_switch)
+        self.polish_gpu_action.setText(
+            "GPU" if gpu_available else "GPU（未检测到 CUDA 后端）"
+        )
+        self.polish_gpu_action.setEnabled(can_switch and gpu_available)
+
+    def show_polish_loading(
+        self,
+        device: PolishDevice,
+        model_id: PolishModelId,
+        *,
+        switching: bool = False,
+    ) -> None:
+        self._polish_feedback_timer.stop()
+        self._polish_feedback_pending = True
+        if device is PolishDevice.OFF:
+            self.overlay.set_message("正在关闭文字润色", "")
+        else:
+            short_name = POLISH_MODEL_SPECS[model_id].display_name.split(
+                "（", 1
+            )[0]
+            title = "正在切换润色模型" if switching else "正在加载润色模型"
+            self.overlay.set_message(
+                title, f"{device.value.upper()} · {short_name}"
+            )
+        self.overlay.show_for_window()
+
+    def show_polish_ready(
+        self,
+        device: PolishDevice,
+        model_id: PolishModelId,
+    ) -> None:
+        self._polish_feedback_timer.stop()
+        self._polish_feedback_pending = True
+        if device is PolishDevice.OFF:
+            self.overlay.set_message(
+                "已关闭文字润色", "", dot_color=QColor(60, 180, 75)
+            )
+        else:
+            short_name = POLISH_MODEL_SPECS[model_id].display_name.split(
+                "（", 1
+            )[0]
+            self.overlay.set_message(
+                "润色模型已就绪",
+                f"{device.value.upper()} · {short_name}",
+                dot_color=QColor(60, 180, 75),
+            )
+        self.overlay.show_for_window()
+        self._polish_feedback_timer.start()
+
+    def hide_polish_loading(self) -> None:
+        self._polish_feedback_timer.stop()
+        self._polish_feedback_pending = False
+        self.overlay.fade_out()
+
+    def show_polishing(
+        self,
+        device: PolishDevice | None = None,
+    ) -> None:
+        self._polish_feedback_timer.stop()
+        self._polish_feedback_pending = False
+        prefix = (
+            f"{device.value.upper()} "
+            if device in (PolishDevice.CPU, PolishDevice.GPU)
+            else ""
+        )
+        self.overlay.set_message(f"{prefix}润色中…", self._latest_preview)
+        self.overlay.show_on_current_screen()
+
+    def show_polish_result(self, outcome: PolishOutcome) -> None:
+        device_label = outcome.device.value.upper()
+        if outcome.status == "modified":
+            title = f"{device_label} 已润色"
+            detail = (
+                f"{outcome.elapsed_seconds:.2f}s"
+                f"（{outcome.original_length}→{outcome.output_length}字）"
+            )
+            dot_color = QColor(60, 180, 75)
+        elif outcome.status == "unchanged":
+            title = f"{device_label} 已校验"
+            detail = f"{outcome.elapsed_seconds:.2f}s（原文准确）"
+            dot_color = QColor(60, 180, 75)
+        else:
+            title = "已保留原文"
+            detail = f"润色未采用（{outcome.elapsed_seconds:.2f}s）"
+            dot_color = QColor(230, 180, 30)
+        self._polish_feedback_pending = True
+        self.overlay.set_message(title, detail, dot_color=dot_color)
+        self.overlay.show_on_current_screen()
+        self._polish_feedback_timer.start()
+
+    def _finish_polish_feedback(self) -> None:
+        self._polish_feedback_pending = False
+        self.overlay.fade_out()
 
     def _refresh_microphones(self) -> None:
         if self._recorder is None:
@@ -610,6 +796,7 @@ class DesktopView:
             capabilities = UiCapabilities.for_state(state)
             self.status_action.setText(f"VIM2：{self._state_label(state)}")
             self.model_menu.setEnabled(capabilities.can_switch_model)
+            self.polish_menu.setEnabled(capabilities.can_switch_model)
             for action in (
                 self.cpu_model_action,
                 self.gpu_model_action,
@@ -640,9 +827,12 @@ class DesktopView:
                 self.overlay.set_message("正在识别", self._latest_preview)
                 self.overlay.show_on_current_screen()
             elif state is AppState.READY:
-                self.overlay.fade_out()
+                if not self._polish_feedback_pending:
+                    self.overlay.fade_out()
         self._rendered_state = state
         self._rendered_model = model_id
+        if state_changed:
+            self._refresh_polish_menu()
 
     def start_recording_timers(
         self,
@@ -653,6 +843,8 @@ class DesktopView:
         self._target_window = target_window
         self._latest_preview = ""
         self._error_hide_timer.stop()
+        self._polish_feedback_timer.stop()
+        self._polish_feedback_pending = False
         self.overlay.set_recording(preview="")
         self.overlay.show_for_cursor(target_window)
         self._preview_timer.setInterval(preview_interval_ms)
@@ -697,6 +889,8 @@ class DesktopView:
         self.tray.showMessage("VIM2", message, icon, timeout_ms)
 
     def show_error(self, message: str) -> None:
+        self._polish_feedback_timer.stop()
+        self._polish_feedback_pending = False
         self._show_tray_message(
             message,
             QSystemTrayIcon.MessageIcon.Critical,
@@ -798,6 +992,8 @@ class DesktopView:
 
     def hide_overlay(self) -> None:
         self._error_hide_timer.stop()
+        if self._polish_feedback_pending:
+            return
         self.overlay.fade_out()
 
     def _on_preview_tick(self) -> None:

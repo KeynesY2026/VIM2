@@ -1,0 +1,441 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+import pytest
+
+from vim2.config import Settings, SettingsRepository
+from vim2.models import ModelId
+from vim2.paths import AppPaths
+from vim2.polish import (
+    POLISH_MODEL_SPECS,
+    LlamaServerManager,
+    LocalLlmPolisher,
+    PolishDevice,
+    PolishModelId,
+    PolishOutcome,
+    PolishUnavailableError,
+    has_llama_cuda_backend,
+    validate_polish_setup,
+)
+from vim2.postprocessing import create_text_postprocessor
+from vim2.state import AppState
+from vim2.ui import DesktopView
+
+
+class _FakeProcess:
+    def __init__(self, *, exit_code: int | None = None) -> None:
+        self._exit_code = exit_code
+        self.terminated = False
+        self.killed = False
+
+    def poll(self) -> int | None:
+        return self._exit_code
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self._exit_code = 0
+
+    def wait(self, timeout: float | None = None) -> int:
+        del timeout
+        if self._exit_code is None:
+            self._exit_code = 0
+        return self._exit_code
+
+    def kill(self) -> None:
+        self.killed = True
+        self._exit_code = -9
+
+
+class _FakePolishServer:
+    def __init__(self, *, fail_with: Exception | None = None) -> None:
+        self.device = PolishDevice.OFF
+        self.model_id = PolishModelId.QWEN3_1_7B
+        self.is_running = False
+        self.base_url: str | None = None
+        self.fail_with = fail_with
+        self.configure_calls: list[tuple[PolishDevice, PolishModelId]] = []
+        self.stopped = 0
+
+    def configure(
+        self,
+        device: PolishDevice,
+        model_id: PolishModelId,
+    ) -> None:
+        self.configure_calls.append((device, model_id))
+        if self.fail_with is not None and device is not PolishDevice.OFF:
+            raise self.fail_with
+        self.device = device
+        self.model_id = model_id
+        self.is_running = device is not PolishDevice.OFF
+        self.base_url = "http://127.0.0.1:18080" if self.is_running else None
+
+    def stop(self) -> None:
+        self.stopped += 1
+        self.device = PolishDevice.OFF
+        self.is_running = False
+        self.base_url = None
+
+
+def _setup_polish_files(
+    tmp_path: Path,
+    *,
+    models: tuple[PolishModelId, ...] = (PolishModelId.QWEN3_1_7B,),
+    with_cuda: bool = False,
+) -> AppPaths:
+    paths = AppPaths.from_root(tmp_path)
+    paths.llama_runtime_dir.mkdir(parents=True, exist_ok=True)
+    exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    (paths.llama_runtime_dir / exe_name).write_bytes(b"stub")
+    if with_cuda:
+        (paths.llama_runtime_dir / "ggml-cuda.dll").write_bytes(b"stub")
+    paths.polish_models_dir.mkdir(parents=True, exist_ok=True)
+    for model_id in models:
+        spec = POLISH_MODEL_SPECS[model_id]
+        (paths.polish_models_dir / spec.filename).write_bytes(b"gguf")
+    return paths
+
+
+def test_validate_polish_setup_uses_single_shared_gguf_for_cpu_and_gpu(
+    tmp_path: Path,
+) -> None:
+    paths = _setup_polish_files(
+        tmp_path,
+        models=(PolishModelId.QWEN3_1_7B,),
+        with_cuda=False,
+    )
+
+    assert validate_polish_setup(paths, PolishDevice.OFF, PolishModelId.QWEN3_1_7B) == []
+    assert validate_polish_setup(paths, PolishDevice.CPU, PolishModelId.QWEN3_1_7B) == []
+    assert not has_llama_cuda_backend(paths)
+    gpu_errors = validate_polish_setup(
+        paths, PolishDevice.GPU, PolishModelId.QWEN3_1_7B
+    )
+    assert any("CUDA" in error for error in gpu_errors)
+
+    (paths.llama_runtime_dir / "ggml-cuda.dll").write_bytes(b"stub")
+    assert has_llama_cuda_backend(paths)
+    assert validate_polish_setup(paths, PolishDevice.GPU, PolishModelId.QWEN3_1_7B) == []
+
+
+def test_llama_server_command_respects_cpu_and_4gb_gpu_layer_budget(
+    tmp_path: Path,
+) -> None:
+    paths = _setup_polish_files(
+        tmp_path,
+        models=(PolishModelId.QWEN3_1_7B,),
+        with_cuda=True,
+    )
+    launched_commands: list[list[str]] = []
+    processes: list[_FakeProcess] = []
+
+    def fake_start(command: list[str], *, cwd: Path):
+        del cwd
+        launched_commands.append(command)
+        proc = _FakeProcess()
+        processes.append(proc)
+        return proc
+
+    manager_4gb = LlamaServerManager(
+        paths,
+        process_starter=fake_start,
+        health_checker=lambda _url: True,
+        vram_gb_provider=lambda: 4.0,
+    )
+
+    manager_4gb.configure(PolishDevice.CPU, PolishModelId.QWEN3_1_7B)
+    assert "-ngl" in launched_commands[-1]
+    assert launched_commands[-1][launched_commands[-1].index("-ngl") + 1] == "0"
+    assert "--log-disable" in launched_commands[-1]
+
+    manager_4gb.configure(PolishDevice.GPU, PolishModelId.QWEN3_1_7B)
+    assert processes[0].terminated
+    assert launched_commands[-1][launched_commands[-1].index("-ngl") + 1] == "22"
+
+    manager_4gb.stop()
+    assert not manager_4gb.is_running
+    assert processes[-1].terminated
+
+
+def test_llama_server_raises_unavailable_when_model_missing(
+    tmp_path: Path,
+) -> None:
+    paths = _setup_polish_files(tmp_path, models=(), with_cuda=False)
+    manager = LlamaServerManager(paths, health_checker=lambda _url: True)
+
+    with pytest.raises(PolishUnavailableError, match="缺少润色模型文件"):
+        manager.configure(PolishDevice.CPU, PolishModelId.QWEN3_1_7B)
+
+
+def test_local_polisher_preserves_structured_output_and_injects_hotwords() -> None:
+    server = _FakePolishServer()
+    server.configure(PolishDevice.CPU, PolishModelId.QWEN3_1_7B)
+    captured_payloads: list[dict[str, object]] = []
+    polishing_notified = []
+
+    def fake_post(
+        url: str,
+        payload: dict[str, object],
+        timeout_seconds: float,
+    ) -> dict[str, object]:
+        assert url.endswith("/v1/chat/completions")
+        assert timeout_seconds == pytest.approx(5.0)
+        captured_payloads.append(payload)
+        structured = "今天安排：\n1. 完成VIM2语音润色功能\n2. 运行三项回归测试"
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": f"<think>internal</think>{json.dumps({'text': structured}, ensure_ascii=False)}"
+                    }
+                }
+            ]
+        }
+
+    polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        hotwords_provider=lambda: ("VIM2", "Fun-ASR"),
+        on_polishing=lambda device: polishing_notified.append(device),
+        http_requester=fake_post,
+    )
+    pipeline = create_text_postprocessor(
+        normalize_numbers=True,
+        polisher=polisher,
+    )
+
+    result = pipeline.process("今天安排第一完成维爱木二语音润色功能第二运行三项回归测试")
+
+    assert polishing_notified == [PolishDevice.CPU]
+    assert result == "今天安排：\n1. 完成 VIM2语音润色功能\n2. 运行3项回归测试"
+    system_message = captured_payloads[0]["messages"][0]["content"]  # type: ignore[index]
+    assert "VIM2" in system_message
+    assert "Fun-ASR" in system_message
+    assert captured_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert captured_payloads[0]["temperature"] == 0.0
+
+
+def test_local_polisher_skips_short_text_and_fails_open_on_error_or_hallucination() -> None:
+    server = _FakePolishServer()
+    server.configure(PolishDevice.CPU, PolishModelId.QWEN3_1_7B)
+    called = []
+
+    def failing_post(url, payload, timeout):
+        del url, payload, timeout
+        called.append(True)
+        raise TimeoutError("timed out")
+
+    polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=failing_post,
+    )
+    assert polisher.process("好的") == "好的"
+    assert called == []
+
+    raw = "请帮我检查这段语音识别的错别字"
+    assert polisher.process(raw) == raw
+    assert len(called) == 1
+
+    hallucinating_polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=lambda _u, _p, _t: {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {"text": "当然可以，这里是一篇很长很长的回答" * 10},
+                            ensure_ascii=False,
+                        )
+                    }
+                }
+            ]
+        },
+    )
+    assert hallucinating_polisher.process(raw) == raw
+
+    over_deleting_polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=lambda _u, _p, _t: {
+            "choices": [{"message": {"content": "13800138000"}}]
+        },
+    )
+    phone_raw = "我现在来测试一下，13800138000"
+    assert over_deleting_polisher.process(phone_raw) == phone_raw
+
+    tail_drop_polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=lambda _u, _p, _t: {
+            "choices": [{"message": {"content": "我刚才说了这个可以吗？最后没有。"}}]
+        },
+    )
+    tail_raw = "我刚才说了这个可以吗？最后没有。输出任何一个字。"
+    assert tail_drop_polisher.process(tail_raw) == tail_raw
+
+    answering_polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=lambda _u, _p, _t: {
+            "choices": [{"message": {"content": "好的，代码位于 polish.py 模块中。"}}]
+        },
+    )
+    question_raw = "在哪个文件里面提供了大模型润色的能力？"
+    assert answering_polisher.process(question_raw) == question_raw
+
+    off_topic_polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=lambda _u, _p, _t: {
+            "choices": [{"message": {"content": "明天北京天气晴朗气温二十度适合出行。"}}]
+        },
+    )
+    assert off_topic_polisher.process(question_raw) == question_raw
+
+
+def test_controller_switches_polish_device_and_model_without_restarting(
+    tmp_path: Path,
+) -> None:
+    from test_controller import _controller
+
+    controller, _, _, _, notifications, _ = _controller(tmp_path, [])
+    polish_server = _FakePolishServer()
+    controller._polish_server = polish_server
+    controller.start()
+    assert controller.state is AppState.READY
+
+    controller.set_polish_device(PolishDevice.CPU)
+    assert controller.polish_device is PolishDevice.CPU
+    assert polish_server.configure_calls[-1] == (
+        PolishDevice.CPU,
+        PolishModelId.QWEN3_1_7B,
+    )
+
+    controller.set_polish_device(PolishDevice.GPU)
+    assert controller.polish_device is PolishDevice.GPU
+    assert polish_server.configure_calls[-1] == (
+        PolishDevice.GPU,
+        PolishModelId.QWEN3_1_7B,
+    )
+
+    controller.set_polish_device(PolishDevice.OFF)
+    assert controller.polish_device is PolishDevice.OFF
+    assert not polish_server.is_running
+    assert notifications.errors == []
+
+    controller.shutdown()
+    assert polish_server.stopped == 1
+
+
+def test_controller_startup_polish_failure_degrades_to_off_without_blocking_asr(
+    tmp_path: Path,
+) -> None:
+    from test_controller import _controller
+
+    controller, _, _, _, notifications, _ = _controller(tmp_path, [])
+    controller._settings = Settings(
+        selected_model=ModelId.CPU,
+        polish_device=PolishDevice.CPU,
+        polish_model=PolishModelId.QWEN3_1_7B,
+    )
+    controller._polish_server = _FakePolishServer(
+        fail_with=PolishUnavailableError("缺少润色模型文件")
+    )
+
+    controller.start()
+
+    assert controller.state is AppState.READY
+    assert controller.polish_device is PolishDevice.OFF
+    assert any("缺少润色模型文件" in msg for msg in notifications.warnings)
+
+
+def test_desktop_view_polish_menu_reflects_availability_and_selection() -> None:
+    _app = QApplication.instance() or QApplication([])
+    view = DesktopView()
+    try:
+        view.bind_polish_availability(lambda: False)
+        view.render_state(AppState.READY, ModelId.CPU)
+        view.render_polish(PolishDevice.CPU, PolishModelId.QWEN3_1_7B)
+
+        assert view.polish_menu.title() == "文字润色：CPU · Qwen3-1.7B"
+        assert view.polish_cpu_action.isChecked()
+        assert not view.polish_gpu_action.isEnabled()
+        assert "未检测到 CUDA 后端" in view.polish_gpu_action.text()
+    finally:
+        view.overlay.close()
+
+
+def test_settings_repository_saves_polish_settings_and_migrates_legacy_0_6b(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home_dir))
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    settings_path = config_dir / "settings.json"
+    settings_path.write_text(
+        json.dumps(
+            {
+                "selected_model": ModelId.CPU.value,
+                "polish_device": "cpu",
+                "polish_model": "qwen3-0.6b-q4",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    repo = SettingsRepository(config_dir)
+    migrated = repo.load()
+    assert migrated.polish_model is PolishModelId.QWEN3_1_7B
+
+    repo.save_polish_settings(PolishDevice.GPU, PolishModelId.QWEN3_1_7B)
+    loaded = repo.load()
+    assert loaded.polish_device is PolishDevice.GPU
+    assert loaded.polish_model is PolishModelId.QWEN3_1_7B
+    assert loaded.selected_model is ModelId.CPU
+
+
+def test_desktop_view_shows_brief_polish_feedback_and_interrupts_on_new_recording() -> None:
+    _app = QApplication.instance() or QApplication([])
+    view = DesktopView()
+    try:
+        view.render_state(AppState.FINALIZING, ModelId.GPU)
+        view.show_polishing(PolishDevice.GPU)
+        assert view.overlay.status_text == "GPU 润色中…"
+
+        view.show_polish_result(
+            PolishOutcome(
+                status="modified",
+                elapsed_seconds=0.13,
+                original_length=39,
+                output_length=32,
+                device=PolishDevice.GPU,
+            )
+        )
+        assert view.overlay.status_text == "GPU 已润色"
+        assert "0.13s（39→32字）" in view.overlay.displayed_text
+        assert view._polish_feedback_timer.interval() == 1000
+        assert view._polish_feedback_timer.isActive()
+
+        view.render_state(AppState.READY, ModelId.GPU)
+        view.hide_overlay()
+        assert view._polish_feedback_pending is True
+        assert view._polish_feedback_timer.isActive()
+
+        view.start_recording_timers(0, 0, 150)
+        assert view._polish_feedback_pending is False
+        assert not view._polish_feedback_timer.isActive()
+
+        view.show_polish_loading(
+            PolishDevice.GPU, PolishModelId.QWEN3_1_7B, switching=True
+        )
+        assert view.overlay.status_text == "正在切换润色模型"
+        assert view.overlay.displayed_text == "GPU · Qwen3-1.7B"
+        view.show_polish_ready(PolishDevice.GPU, PolishModelId.QWEN3_1_7B)
+        assert view.overlay.status_text == "润色模型已就绪"
+        assert view._polish_feedback_timer.isActive()
+    finally:
+        view.overlay.close()

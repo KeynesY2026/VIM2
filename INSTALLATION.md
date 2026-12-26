@@ -13,7 +13,7 @@
 | Qwen3-ASR 0.6B INT8 (CPU) | 否 | `.models\sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25` | 无 NVIDIA 显卡 |
 | Fun-ASR-Nano 2512 (GPU) | 是（4GB+） | `.models\Fun-ASR-Nano-2512-hf` | 推荐，响应更快、中英混说质量高 |
 
-两种模式共用可选的实时流式预览模型（`.models\streaming-preview-zh-en`）与 Silero VAD（`.models\silero_vad.onnx`）。VIM2 启动时不会自动下载模型，目录名称和层级必须与上表一致。
+两种模式共用可选的实时流式预览模型（`.models\streaming-preview-zh-en`）与 Silero VAD（`.models\silero_vad.onnx`），并可选配本地文字润色小模型（`.models\llm-polish\`，CPU 与 GPU 共用同一份 GGUF 文件）。VIM2 启动时不会自动下载模型，目录名称和层级必须与上表及第 6 节一致。
 
 ## 2. 安装 Python 3.13 x64
 
@@ -141,6 +141,29 @@ python -c "import urllib.request; urllib.request.urlretrieve('https://github.com
 
 也可以启动后从托盘的“识别模型”菜单切换。
 
+### C. 本地大模型文字润色（可选，CPU / GPU 共用同一份模型）
+
+如果需要在语音识别定稿后进一步修正同音错别字、去除口癖，并将多要点口述内容整理为分段或编号列表，可以放置本地 `llama-server` 和 Qwen3 GGUF 小模型（不安装也不影响语音识别启动）。
+
+1. **放置 `llama-server`（推理程序）**：
+   - 从 [ggml-org/llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 下载 Windows x64 预编译包：
+     - **纯 CPU 机器**：下载 `llama-b*-bin-win-cpu-x64.zip`（或 `avx2` 版），提取 `llama-server.exe` 与所有 `*.dll` 放入 `runtime\llama\`。
+     - **NVIDIA GPU 机器（同时支持 CPU 与 GPU 切换）**：下载 `llama-b*-bin-win-cuda-12.4-x64.zip` 及对应的 `cudart-llama-bin-win-cuda-12.4-x64.zip`，提取 `llama-server.exe` 与所有 `*.dll`（含 `ggml-cuda.dll`、`cublas64_12.dll`、`cudart64_12.dll` 等）放入 `runtime\llama\`。
+
+2. **下载并放置 GGUF 润色模型（CPU / GPU 共用同一份文件）**：
+
+```powershell
+New-Item -ItemType Directory -Force .\.models\llm-polish | Out-Null
+# Qwen3-1.7B（约 1.06 GB；4GB 显存自动控制卸载层数）
+curl.exe -fL -o .\.models\llm-polish\Qwen3-1.7B-Q4_K_M.gguf "https://modelscope.cn/models/unsloth/Qwen3-1.7B-GGUF/resolve/master/Qwen3-1.7B-Q4_K_M.gguf"
+```
+
+（若使用 Hugging Face，可将上述地址替换为 `https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf`。）
+
+3. **开启与切换**：
+   - 启动 VIM2 后，右键托盘图标 → **“文字润色”**，可直接在 `关闭 / CPU / GPU` 之间即时切换，仅在后台重启 `llama-server`，无需重启 VIM2。
+   - 也可以在 `config\settings.json`（或 `~/.vim2/settings.local.json`）中预设 `polish_device`（`off` / `cpu` / `gpu`）、`polish_model`（`qwen3-1.7b-q4`）和 `polish_timeout_ms`（默认 `5000`）。
+
 ## 7. 检查安装
 
 确保配置中选择的模型已经下载，然后执行：
@@ -169,4 +192,5 @@ python -m vim2 --check
 - **CUDA unavailable：** 执行 `nvidia-smi` 和 `python -c "import torch; print(torch.cuda.is_available())"`，更新驱动并重启；无 NVIDIA 显卡请改用 CPU 模型。
 - **Hugging Face 下载失败：** 重新运行同一命令会复用已完成文件。也可在另一台联网电脑下载完整模型目录后复制到 `.models`。
 - **CPU 模型仍报 GPU 错误：** 确认配置中的 `selected_model` 是 `qwen3-asr-0.6b-int8-cpu`。
+- **文字润色菜单中 GPU 灰显或提示缺少模型：** 确认 `runtime\llama\llama-server.exe` 及 `ggml-cuda.dll` 等 DLL 已放入 `runtime\llama\`，且 `.models\llm-polish\` 下存在对应的 `.gguf` 文件（见第 6 节 C）。润色服务不可用或超时时会自动静默回退至原始语音识别结果，不会丢失已说出的文字。
 - **录音没有声音：** 右键 VIM2 托盘图标，在“麦克风”菜单查看当前输入，可临时选择其他麦克风或恢复“跟随 Windows 默认”。也可以在 Windows 的 **设置 > 系统 > 声音 > 输入** 中更改默认麦克风，下一次录音生效。请同时允许桌面应用访问麦克风。

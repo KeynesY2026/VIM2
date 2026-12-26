@@ -8,6 +8,7 @@ _DIGITS = {
     "零": 0,
     "〇": 0,
     "一": 1,
+    "幺": 1,
     "二": 2,
     "两": 2,
     "三": 3,
@@ -20,14 +21,17 @@ _DIGITS = {
 }
 _SMALL_UNITS = {"十": 10, "百": 100, "千": 1_000}
 _LARGE_UNITS = {"万": 10_000, "亿": 100_000_000}
-_CHINESE_NUMBER = r"[负零〇一二两三四五六七八九十百千万亿点]+"
+_CHINESE_NUMBER = r"[负零〇一幺二两三四五六七八九十百千万亿点]+"
 _CHINESE_NUMBER_RE = re.compile(_CHINESE_NUMBER)
 _CHINESE_PERCENT_RE = re.compile(rf"百分之(?P<number>{_CHINESE_NUMBER})")
 _SPACED_CHINESE_DIGITS_RE = re.compile(
-    r"[零〇一二两三四五六七八九](?:\s+[零〇一二两三四五六七八九])+"
+    r"[零〇一幺二两三四五六七八九](?:\s+[零〇一幺二两三四五六七八九])+"
 )
 _QUANTITY_SUFFIXES = frozenset(
     "年月日号个只本件次岁米斤克吨秒分时天周元角度章页项位名人台套张"
+)
+_SINGLE_YI_PRESERVE_CLASSIFIERS = frozenset(
+    "个只本件次章页项位名人台套张"
 )
 _SHIFEN_QUANTITY_FOLLOWERS = frozenset("钟之")
 _APPROXIMATE_CHINESE_PAIRS = frozenset(
@@ -174,8 +178,24 @@ def _replace_spaced_chinese_digits(match: re.Match[str]) -> str:
     )
 
 
-def _should_preserve_chinese_token(token: str, source: str, end: int) -> bool:
+def _should_preserve_chinese_token(
+    token: str,
+    source: str,
+    start: int,
+    end: int,
+) -> bool:
+    prev_character = source[start - 1 : start] if start > 0 else ""
     next_character = source[end : end + 1]
+    if "幺" in token:
+        if any(character not in _DIGITS for character in token):
+            return True
+        if token == "幺" and not (
+            (prev_character.isascii() and prev_character.isdigit())
+            or (next_character.isascii() and next_character.isdigit())
+        ):
+            return True
+    if token == "一" and next_character in _SINGLE_YI_PRESERVE_CLASSIFIERS:
+        return True
     if (
         len(token) == 1
         and next_character
@@ -211,7 +231,9 @@ def _should_preserve_chinese_token(token: str, source: str, end: int) -> bool:
 
 def _replace_chinese_number(match: re.Match[str], source: str) -> str:
     token = match.group(0)
-    if _should_preserve_chinese_token(token, source, match.end()):
+    if _should_preserve_chinese_token(
+        token, source, match.start(), match.end()
+    ):
         return token
     value = _normalize_number_expression(
         token,

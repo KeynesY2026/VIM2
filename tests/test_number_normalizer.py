@@ -71,7 +71,9 @@ def test_concatenates_atomic_values_when_chinese_expression_is_invalid() -> None
 def test_converts_numbers_before_classifiers() -> None:
     normalizer = NumberNormalizer()
 
-    assert normalizer.process("我有一个问题") == "我有1个问题"
+    assert normalizer.process("我有一个问题") == "我有一个问题"
+    assert normalizer.process("一套规则和一个大模型") == "一套规则和一个大模型"
+    assert normalizer.process("一月一日一秒一元一米") == "1月1日1秒1元1米"
     assert normalizer.process("一百个文件") == "100个文件"
     assert normalizer.process("三个人") == "3个人"
 
@@ -178,6 +180,22 @@ def test_preserves_common_two_char_chinese_approximate_number_phrases(
 
 def test_still_normalizes_two_char_digits_not_followed_by_chinese_noun() -> None:
     assert NumberNormalizer().process("编号三五。") == "编号35。"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("电话号码是幺三八零零幺三八零零零", "电话号码是13800138000"),
+        ("我刚报了一串电话号码，幺三八零零幺0。", "我刚报了一串电话号码，1380010。"),
+        ("138001380幺0", "13800138010"),
+        ("验证码是幺 二 三", "验证码是123"),
+        ("老幺和幺妹别出幺蛾子", "老幺和幺妹别出幺蛾子"),
+    ],
+)
+def test_normalizes_yao_in_digit_sequences_without_affecting_ordinary_words(
+    text: str, expected: str
+) -> None:
+    assert NumberNormalizer().process(text) == expected
 
 
 @pytest.mark.parametrize(

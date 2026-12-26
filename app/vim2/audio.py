@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -55,6 +56,7 @@ class AudioRecorder:
         sounddevice: Any | None = None,
         sample_rate: int = 16_000,
         default_input_id: Callable[[], bytes] | None = None,
+        tail_drain_seconds: float = 0.2,
     ) -> None:
         if sounddevice is None:
             import sounddevice
@@ -62,6 +64,7 @@ class AudioRecorder:
             sounddevice = sounddevice
         self._sounddevice = sounddevice
         self._sample_rate = sample_rate
+        self._tail_drain_seconds = max(0.0, tail_drain_seconds)
         self._stream: Any | None = None
         self._chunks: list[np.ndarray] = []
         self._base_frame = 0
@@ -305,15 +308,19 @@ class AudioRecorder:
                 raise RuntimeError("No recording is in progress")
             stream = self._stream
             self._stream = None
-            self._accepting_audio = False
             self._sealing = True
         try:
+            if self._tail_drain_seconds > 0:
+                time.sleep(self._tail_drain_seconds)
+            with self._lock:
+                self._accepting_audio = False
             try:
                 stream.stop()
             finally:
                 stream.close()
         except Exception:
             with self._lock:
+                self._accepting_audio = False
                 self._sealing = False
             raise
         with self._lock:

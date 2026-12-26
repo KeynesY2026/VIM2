@@ -32,6 +32,11 @@ from vim2.hotkey import (
 )
 from vim2.hotwords import HotwordRepository
 from vim2.paths import AppPaths
+from vim2.polish import (
+    LlamaServerManager,
+    LocalLlmPolisher,
+    has_llama_cuda_backend,
+)
 from vim2.postprocessing import create_text_postprocessor
 from vim2.preflight import PreflightChecker
 from vim2.recognizer import QwenRecognizer, TranscriptionCancelled
@@ -171,6 +176,11 @@ class _HotkeyBridge(QObject):
     cancel_requested = Signal()
 
 
+class _PolishBridge(QObject):
+    polishing_started = Signal(object)
+    polishing_finished = Signal(object)
+
+
 def _enable_per_monitor_dpi() -> None:
     user32().SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 
@@ -269,6 +279,19 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         windows_api,
         wait_until_hotkey_released=hotkey.wait_until_released,
     )
+    polish_bridge = _PolishBridge()
+    polish_bridge.polishing_started.connect(view.show_polishing)
+    polish_bridge.polishing_finished.connect(view.show_polish_result)
+    polish_server = LlamaServerManager(paths)
+    polisher = LocalLlmPolisher(
+        polish_server,
+        hotwords_provider=lambda: HotwordRepository(
+            paths.hotwords_file
+        ).load().entries,
+        timeout_ms=settings.polish_timeout_ms,
+        on_polishing=polish_bridge.polishing_started.emit,
+        on_polished=polish_bridge.polishing_finished.emit,
+    )
     session = VoiceSession(
         machine,
         recorder,
@@ -277,7 +300,8 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         tail_overlap_seconds=settings.tail_overlap_seconds,
         preview_window_seconds=settings.preview_window_seconds,
         text_postprocessor=create_text_postprocessor(
-            normalize_numbers=settings.normalize_numbers
+            normalize_numbers=settings.normalize_numbers,
+            polisher=polisher,
         ),
     )
     runner = QtTaskRunner()
@@ -296,6 +320,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         preflight_check=lambda model_id: PreflightChecker(paths).check(
             model_id, check_cuda=False
         ),
+        polish_server=polish_server,
     )
     hotword_editor.changed.connect(controller.hotwords_file_changed)
     bridge.toggle_requested.connect(controller.toggle_recording)
@@ -306,6 +331,9 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         restore_focus=foreground.restore_last_active,
     )
     view.bind_microphones(recorder)
+    view.bind_polish_availability(
+        lambda: has_llama_cuda_backend(paths)
+    )
 
     try:
         hotkey.start()

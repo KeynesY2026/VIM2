@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import re
 import threading
 import traceback
 from pathlib import Path
@@ -11,6 +12,13 @@ from typing import Any
 import numpy as np
 
 logger = logging.getLogger(__name__)
+_FUNASR_SILENCE_TOKEN_RE = re.compile(
+    r"(?i)(?:<\|\s*sil\s*\|>|/\s*(?:sil|noise)\b)"
+)
+
+
+def _clean_funasr_text(text: str) -> str:
+    return _FUNASR_SILENCE_TOKEN_RE.sub("", text).strip()
 
 
 class FunAsrGpuEngine:
@@ -173,7 +181,7 @@ class FunAsrGpuEngine:
                     decoded = self._processor.batch_decode(
                         gen_ids[:, prompt_len:], skip_special_tokens=True
                     )
-                    return decoded[0].strip() if decoded else ""
+                    return _clean_funasr_text(decoded[0]) if decoded else ""
             except (RuntimeError, ValueError, MemoryError) as exc:
                 traceback.clear_frames(exc.__traceback__)
                 raise
