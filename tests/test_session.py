@@ -156,7 +156,7 @@ def test_draft_session_uses_bounded_context_and_verifies_whole_audio_without_sea
     recorder = FakeRecorder(artifact)
     recognizer = DraftRecognizer(["old.", "corrected final."])
     session = VoiceSession(_ready_machine(), recorder, recognizer, FakePaster())
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
     assert session.preview() == "old."
     assert recorder.snapshot_max_seconds == [60]
     assert session.stop() == "corrected final."
@@ -177,7 +177,7 @@ def test_draft_preview_rests_after_completion_and_stop_never_waits(tmp_path, mon
     )
     recognizer = DraftRecognizer(["first", "second", "final"])
     session = VoiceSession(_ready_machine(), recorder, recognizer, FakePaster())
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
     assert session.preview() == "first"
     now[0] = 5.49
     assert session.preview() is None
@@ -204,7 +204,7 @@ def test_draft_preview_flushes_pause_once_then_skips_silence(tmp_path, monkeypat
     )
     recognizer = DraftRecognizer(["first", "sentence end"])
     session = VoiceSession(_ready_machine(), recorder, recognizer, FakePaster())
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
     assert session.preview() == "first"
     now[0] = 6.0
     assert session.preview() == "sentence end"
@@ -222,7 +222,7 @@ def test_draft_preview_error_is_throttled_but_retry_keeps_full_audio(tmp_path, m
     recorder = FakeRecorder(_long_artifact(tmp_path))
     recognizer = DraftRecognizer([RuntimeError("preview failed"), "recovered"])
     session = VoiceSession(_ready_machine(), recorder, recognizer, FakePaster())
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
     with pytest.raises(RuntimeError, match="preview failed"):
         session.preview()
     now[0] = 2.0
@@ -248,7 +248,7 @@ def test_draft_preview_keeps_five_second_cadence_and_rest_after_completion(tmp_p
 
     recognizer = SlowRecognizer(["first", "second"])
     session = VoiceSession(_ready_machine(), recorder, recognizer, FakePaster())
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
     assert session.preview() == "first"
     now[0] = 5.99
     assert session.preview() is None
@@ -269,7 +269,7 @@ def test_draft_preview_resumes_after_long_pause_and_audits_missed_quiet_speech(
     )
     recognizer = DraftRecognizer(["first", "resumed", "quiet audit"])
     session = VoiceSession(_ready_machine(), recorder, recognizer, FakePaster())
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
     assert session.preview() == "first"
     now[0] = 61.0
     assert session.preview() == "resumed"
@@ -292,7 +292,7 @@ def test_missing_gpu_vad_does_not_leave_microphone_open(tmp_path, monkeypatch):
         _ready_machine(), recorder, DraftRecognizer([]), FakePaster()
     )
     with pytest.raises(RuntimeError, match="webrtcvad-wheels"):
-        session.start(target_window=42, model_id=ModelId.FAST)
+        session.start(target_window=42, model_id=ModelId.GPU)
     assert not recorder.started
     assert session.state is AppState.READY
 
@@ -316,7 +316,7 @@ def test_five_minute_pause_skips_inference_but_keeps_entire_final_audio(monkeypa
     recorder.snapshot = snapshot
     recognizer = DraftRecognizer(["first", "sentence end", "final"])
     session = VoiceSession(_ready_machine(), recorder, recognizer, FakePaster())
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
     assert session.preview() == "first"
     now[0] = 6.0
     assert session.preview() == "sentence end"
@@ -334,7 +334,7 @@ def test_draft_retry_clears_old_tokens_but_preserves_failed_recording(tmp_path):
     recorder = FakeRecorder(artifact)
     recognizer = DraftRecognizer([RuntimeError("failed"), "retry"])
     session = VoiceSession(_ready_machine(), recorder, recognizer, FakePaster())
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
     with pytest.raises(FinalRecognitionError):
         session.stop()
     assert recorder.discarded == []
@@ -348,7 +348,7 @@ def test_cancelling_draft_recording_clears_session_tokens(tmp_path):
     session = VoiceSession(
         _ready_machine(), FakeRecorder(_artifact(tmp_path)), recognizer, FakePaster()
     )
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
     session.cancel()
     assert recognizer.resets == 2
 
@@ -362,11 +362,11 @@ def test_final_recognition_uses_complete_recording_then_pastes_and_deletes(
     paster = FakePaster()
     session = VoiceSession(_ready_machine(), recorder, recognizer, paster)
 
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
     result = session.stop()
 
     assert result == "最终文本"
-    assert recognizer.calls == [(artifact, ModelId.FAST)]
+    assert recognizer.calls == [(artifact, ModelId.GPU)]
     assert paster.calls == [("最终文本", 42)]
     assert recorder.discarded == [artifact]
     assert session.state is AppState.READY
@@ -384,7 +384,7 @@ def test_final_output_adds_spaces_between_chinese_and_english(
         paster,
     )
 
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
     result = session.stop()
 
     assert result == "使用 VS Code 处理 API 请求，部署 Kubernetes 服务"
@@ -409,7 +409,7 @@ def test_final_output_uses_injected_text_postprocessor(
         text_postprocessor=PrefixPostProcessor(),
     )
 
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
 
     assert session.stop() == "processed: one hundred files"
 
@@ -424,7 +424,7 @@ def test_empty_result_does_not_touch_clipboard(tmp_path: Path) -> None:
         paster,
     )
 
-    session.start(target_window=42, model_id=ModelId.FAST)
+    session.start(target_window=42, model_id=ModelId.GPU)
 
     assert session.stop() == ""
     assert paster.calls == []
@@ -444,7 +444,7 @@ def test_failed_recognition_retains_audio_and_retry_uses_original_model(
         FakePaster(),
         tail_overlap_seconds=5,
     )
-    session.start(target_window=7, model_id=ModelId.ACCURATE)
+    session.start(target_window=7, model_id=ModelId.CPU)
 
     with pytest.raises(FinalRecognitionError, match="CUDA OOM"):
         session.stop()
@@ -454,8 +454,8 @@ def test_failed_recognition_retains_audio_and_retry_uses_original_model(
 
     assert session.retry() == "retry result"
     assert recognizer.calls == [
-        (artifact, ModelId.ACCURATE),
-        (artifact, ModelId.ACCURATE),
+        (artifact, ModelId.CPU),
+        (artifact, ModelId.CPU),
     ]
     assert artifact in recorder.discarded
     assert session.state is AppState.READY
@@ -474,7 +474,7 @@ def test_export_failed_recording_preserves_exact_audio_and_failure_context(tmp_p
         _ready_machine(), recorder,
         FakeRecognizer([GpuGenerationLimitError([3, 4]), "recovered"]), paster,
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     with pytest.raises(FinalRecognitionError):
         session.stop()
     assert list(tmp_path.iterdir()) == []
@@ -492,7 +492,7 @@ def test_export_failed_recording_preserves_exact_audio_and_failure_context(tmp_p
         assert rate == 16_000
         details = json.loads(archive.read("metadata.json"))
     assert details["schema_version"] == 1
-    assert details["model_id"] == ModelId.FAST.value
+    assert details["model_id"] == ModelId.GPU.value
     assert details["audio"]["frames"] == 4
     assert details["audio"]["warnings"] == ["input overflow"]
     assert details["recognizer"]["hotwords"] == ["VIM2"]
@@ -522,7 +522,7 @@ def test_export_write_failure_preserves_existing_file_and_pending_audio(
         _ready_machine(), FakeRecorder(artifact),
         FakeRecognizer([RuntimeError("decode failed"), "recovered"]), FakePaster(),
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     with pytest.raises(FinalRecognitionError):
         session.stop()
     destination = tmp_path / "failure.zip"
@@ -551,7 +551,7 @@ def test_wav_export_survives_metadata_serialization_failure(tmp_path):
     recognizer.debug_context = lambda: {"unserializable": object()}
     recorder = FakeRecorder(artifact)
     session = VoiceSession(_ready_machine(), recorder, recognizer, FakePaster())
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     with pytest.raises(FinalRecognitionError):
         session.stop()
     with pytest.raises(TypeError):
@@ -575,7 +575,7 @@ def test_wav_write_failure_preserves_destination_and_retry(tmp_path, monkeypatch
         _ready_machine(), recorder,
         FakeRecognizer([RuntimeError("failed"), "recovered"]), FakePaster(),
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     with pytest.raises(FinalRecognitionError):
         session.stop()
     destination = tmp_path / "audio.wav"
@@ -598,7 +598,7 @@ def test_discarded_failure_cannot_be_exported(tmp_path):
         _ready_machine(), FakeRecorder(_artifact(tmp_path)),
         FakeRecognizer([RuntimeError("failed")]), FakePaster(),
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     with pytest.raises(FinalRecognitionError):
         session.stop()
     session.cancel()
@@ -615,7 +615,7 @@ def test_cancel_during_recording_never_recognizes_or_pastes(
     recognizer = FakeRecognizer(["unexpected"])
     paster = FakePaster()
     session = VoiceSession(_ready_machine(), recorder, recognizer, paster)
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
 
     session.cancel()
 
@@ -636,12 +636,12 @@ def test_live_preview_uses_selected_model_and_keeps_recording(
         FakePaster(),
         tail_overlap_seconds=5,
     )
-    session.start(target_window=7, model_id=ModelId.ACCURATE)
+    session.start(target_window=7, model_id=ModelId.CPU)
 
     preview = session.preview()
 
     assert preview == "临时文本"
-    assert recognizer.calls[0][1] is ModelId.ACCURATE
+    assert recognizer.calls[0][1] is ModelId.CPU
     assert recognizer.calls[0][0] in recorder.discarded
     assert session.state is AppState.RECORDING
 
@@ -666,7 +666,7 @@ def test_live_preview_uses_stable_checkpoint_tail_before_window_limit(
         FakePaster(),
         preview_window_seconds=12,
     )
-    session.start(target_window=7, model_id=ModelId.ACCURATE)
+    session.start(target_window=7, model_id=ModelId.CPU)
 
     assert session.preview() == "第一句。第二句。第三句还没说完"
     assert session.preview() == "第一句。第二句。第三句。第四句还没说完"
@@ -675,7 +675,7 @@ def test_live_preview_uses_stable_checkpoint_tail_before_window_limit(
     assert complete.frame_count == 176_000
     assert start_frame == 80_000
     assert tail.frame_count == 96_000
-    assert recognizer.calls[-1] == (tail, ModelId.ACCURATE)
+    assert recognizer.calls[-1] == (tail, ModelId.CPU)
 
 
 def test_long_live_preview_only_transcribes_bounded_recent_audio(
@@ -694,7 +694,7 @@ def test_long_live_preview_only_transcribes_bounded_recent_audio(
         FakePaster(),
         preview_window_seconds=8,
     )
-    session.start(target_window=7, model_id=ModelId.ACCURATE)
+    session.start(target_window=7, model_id=ModelId.CPU)
 
     assert session.preview() == "最近的文本"
 
@@ -703,11 +703,11 @@ def test_long_live_preview_only_transcribes_bounded_recent_audio(
     assert complete.frame_count == 656_000
     assert start_frame == complete.frame_count - (complete.sample_rate * 8)
     assert window.duration_seconds == 8
-    assert recognizer.calls == [(window, ModelId.ACCURATE)]
+    assert recognizer.calls == [(window, ModelId.CPU)]
     assert window in recorder.discarded
     assert complete in recorder.discarded
     assert session.stop() == "完整文本"
-    assert recognizer.calls[-1] == (artifact, ModelId.ACCURATE)
+    assert recognizer.calls[-1] == (artifact, ModelId.CPU)
 
 
 def test_stable_checkpoint_uses_bounded_snapshot_absolute_end_frame(
@@ -742,7 +742,7 @@ def test_stable_checkpoint_uses_bounded_snapshot_absolute_end_frame(
         ),
         FakePaster(),
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
 
     session.preview()
     session.preview()
@@ -766,7 +766,7 @@ def test_bounded_snapshot_without_anchor_does_not_advance_checkpoint(
     session = VoiceSession(
         _ready_machine(), recorder, FakeRecognizer(["第一句。第二句。"]), FakePaster()
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
 
     session.preview()
 
@@ -796,7 +796,7 @@ def test_bounded_preview_merges_an_exact_stable_sentence_anchor(
         FakePaster(),
         preview_window_seconds=12,
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     for _ in range(3):
         session.preview()
 
@@ -817,13 +817,13 @@ def test_stop_after_live_preview_transcribes_complete_recording(
     session = VoiceSession(
         _ready_machine(), FakeRecorder(artifact), recognizer, paster
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     assert session.preview() == "前半句"
 
     result = session.stop()
 
     assert result == "前半句和最后一段"
-    assert recognizer.calls[-1] == (artifact, ModelId.FAST)
+    assert recognizer.calls[-1] == (artifact, ModelId.GPU)
     assert len(recognizer.calls) == 2
     assert paster.calls == [("前半句和最后一段", 7)]
 
@@ -842,7 +842,7 @@ def test_stable_prefix_uses_overlapped_tail_for_final_result(
     )
     paster = FakePaster()
     session = VoiceSession(_ready_machine(), recorder, recognizer, paster)
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
 
     assert session.preview() == "第一句。未完成"
     assert session.preview() == "第一句。变化"
@@ -853,7 +853,7 @@ def test_stable_prefix_uses_overlapped_tail_for_final_result(
     complete, start_frame, tail = recorder.slices[-1]
     assert complete == artifact
     assert start_frame == 608_000
-    assert recognizer.calls[-1] == (tail, ModelId.FAST)
+    assert recognizer.calls[-1] == (tail, ModelId.GPU)
     assert paster.calls == [("第一句。最后一段。", 7)]
     assert tail in recorder.discarded
     assert artifact in recorder.discarded
@@ -883,7 +883,7 @@ def test_unusable_tail_falls_back_to_complete_recording(
     )
     paster = FakePaster()
     session = VoiceSession(_ready_machine(), recorder, recognizer, paster)
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     for _ in range(3):
         session.preview()
 
@@ -892,8 +892,8 @@ def test_unusable_tail_falls_back_to_complete_recording(
     tail = recorder.slices[-1][2]
     assert result == "第一句。完整尾段。"
     assert recognizer.calls[-2:] == [
-        (tail, ModelId.FAST),
-        (artifact, ModelId.FAST),
+        (tail, ModelId.GPU),
+        (artifact, ModelId.GPU),
     ]
     assert paster.calls == [("第一句。完整尾段。", 7)]
     assert tail in recorder.discarded
@@ -920,7 +920,7 @@ def test_tail_recognition_error_falls_back_to_complete_recording(
     )
     paster = FakePaster()
     session = VoiceSession(_ready_machine(), recorder, recognizer, paster)
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     session.preview()
     session.preview()
     session.preview()
@@ -930,8 +930,8 @@ def test_tail_recognition_error_falls_back_to_complete_recording(
     tail = recorder.slices[-1][2]
     assert result == "第一句。完整尾段。"
     assert recognizer.calls[-2:] == [
-        (tail, ModelId.FAST),
-        (artifact, ModelId.FAST),
+        (tail, ModelId.GPU),
+        (artifact, ModelId.GPU),
     ]
     assert paster.calls == [("第一句。完整尾段。", 7)]
     assert tail in recorder.discarded
@@ -966,7 +966,7 @@ def test_tail_slice_error_falls_back_to_complete_recording(
     )
     paster = FakePaster()
     session = VoiceSession(_ready_machine(), recorder, recognizer, paster)
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     for _ in range(3):
         session.preview()
     recorder.slice_error = slice_error
@@ -974,7 +974,7 @@ def test_tail_slice_error_falls_back_to_complete_recording(
     result = session.stop()
 
     assert result == "第一句。完整尾段。"
-    assert recognizer.calls[-1] == (artifact, ModelId.FAST)
+    assert recognizer.calls[-1] == (artifact, ModelId.GPU)
     assert paster.calls == [("第一句。完整尾段。", 7)]
     assert artifact in recorder.discarded
     assert session.state is AppState.READY
@@ -1001,7 +1001,7 @@ def test_failed_tail_and_full_recognition_retries_complete_recording(
     )
     paster = FakePaster()
     session = VoiceSession(_ready_machine(), recorder, recognizer, paster)
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     for _ in range(3):
         session.preview()
 
@@ -1014,7 +1014,7 @@ def test_failed_tail_and_full_recognition_retries_complete_recording(
     assert session.state is AppState.RETRY_PENDING
 
     assert session.retry() == "第一句。重试成功。"
-    assert recognizer.calls[-1] == (artifact, ModelId.FAST)
+    assert recognizer.calls[-1] == (artifact, ModelId.GPU)
     assert paster.calls == [("第一句。重试成功。", 7)]
     assert artifact in recorder.discarded
     assert session.state is AppState.READY
@@ -1041,7 +1041,7 @@ def test_cancel_after_optimized_finalization_failure_cleans_audio(
     session = VoiceSession(
         _ready_machine(), recorder, recognizer, FakePaster()
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     for _ in range(3):
         session.preview()
     with pytest.raises(FinalRecognitionError, match="full failed"):
@@ -1076,7 +1076,7 @@ def test_shutdown_after_optimized_finalization_failure_cleans_audio(
     session = VoiceSession(
         _ready_machine(), recorder, recognizer, FakePaster()
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     for _ in range(3):
         session.preview()
     with pytest.raises(FinalRecognitionError, match="full failed"):
@@ -1104,13 +1104,13 @@ def test_tail_over_ratio_limit_uses_complete_recording(
     session = VoiceSession(
         _ready_machine(), recorder, recognizer, FakePaster()
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     for _ in range(3):
         session.preview()
 
     assert session.stop() == "完整结果。"
     assert all(source is not artifact for source, _, _ in recorder.slices)
-    assert recognizer.calls[-1] == (artifact, ModelId.FAST)
+    assert recognizer.calls[-1] == (artifact, ModelId.GPU)
 
 
 def test_stop_falls_back_to_full_audio_when_live_result_is_empty(
@@ -1122,7 +1122,7 @@ def test_stop_falls_back_to_full_audio_when_live_result_is_empty(
     session = VoiceSession(
         _ready_machine(), FakeRecorder(artifact), recognizer, paster
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     assert session.preview() == ""
 
     result = session.stop()
@@ -1140,7 +1140,7 @@ def test_live_preview_failure_does_not_stop_recording(tmp_path: Path) -> None:
         FakeRecognizer([RuntimeError("temporary failure")]),
         FakePaster(),
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
 
     with pytest.raises(RuntimeError, match="temporary failure"):
         session.preview()
@@ -1156,7 +1156,7 @@ def test_microphone_stop_failure_returns_session_to_ready(
     session = VoiceSession(
         _ready_machine(), recorder, FakeRecognizer([]), FakePaster()
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
 
     with pytest.raises(RuntimeError, match="input overflow"):
         session.stop()
@@ -1172,7 +1172,7 @@ def test_microphone_seal_failure_during_preview_returns_session_to_ready(
     session = VoiceSession(
         _ready_machine(), recorder, FakeRecognizer([]), FakePaster()
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     session._machine.transition_to(AppState.LIVE_TRANSCRIBING)
 
     with pytest.raises(RuntimeError, match="cannot stop input"):
@@ -1188,7 +1188,7 @@ def test_shutdown_during_live_preview_stops_capture_without_state_race(
     session = VoiceSession(
         _ready_machine(), recorder, FakeRecognizer([]), FakePaster()
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     session._machine.transition_to(AppState.LIVE_TRANSCRIBING)
 
     session.shutdown()
@@ -1207,7 +1207,7 @@ def test_preview_after_recorder_sealed_raises_transcription_cancelled() -> None:
     session = VoiceSession(
         _ready_machine(), recorder, FakeRecognizer(["preview"]), FakePaster()
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     recorder.seal()
 
     with pytest.raises(TranscriptionCancelled):
@@ -1234,7 +1234,7 @@ def test_begin_shutdown_prevents_pasting_after_final_recognition(
         ShutdownTriggeringRecognizer(["should not paste"]),
         paster,
     )
-    session.start(target_window=7, model_id=ModelId.FAST)
+    session.start(target_window=7, model_id=ModelId.GPU)
     machine.transition_to(AppState.FINALIZING)
 
     result = session.stop(manage_state=False)

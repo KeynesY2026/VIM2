@@ -37,7 +37,7 @@ def run(argv: Sequence[str] | None = None) -> int:
 
     recognizer = QwenRecognizer(AppPaths.from_root(args.root))
     uses_cuda = (
-        MODEL_SPECS[args.model].backend is ModelBackend.QWEN_CUDA
+        MODEL_SPECS[args.model].backend is ModelBackend.FUNASR_TWO_PASS_CUDA
     )
     monitor = NvidiaSmiMonitor() if uses_cuda else None
     torch = None

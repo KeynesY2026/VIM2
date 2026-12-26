@@ -68,8 +68,8 @@ def write_failure_case(
             "loaded_package_versions": {
                 name: module.__version__
                 for name in (
-                    "numpy", "soundfile", "torch", "transformers",
-                    "qwen_asr", "sherpa_onnx",
+                    "numpy", "soundfile", "torch", "torchaudio",
+                    "transformers", "sherpa_onnx",
                 )
                 if (module := sys.modules.get(name)) is not None
                 and isinstance(getattr(module, "__version__", None), str)

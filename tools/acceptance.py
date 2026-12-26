@@ -83,7 +83,7 @@ def main() -> int:
             is ModelBackend.SHERPA_ONNX_CPU
         ):
             continue
-        limit = 3.8 if model_id is ModelId.ACCURATE else 2.5
+        limit = 3.6
         if peak is None:
             failures.append(
                 f"{MODEL_SPECS[model_id].display_name}: peak VRAM was not measured."

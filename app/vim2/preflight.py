@@ -68,23 +68,21 @@ class PreflightChecker:
             else:
                 modules = (
                     "torch",
+                    "torchaudio",
                     "PySide6",
-                    "qwen_asr",
                     "sounddevice",
-                    "bitsandbytes",
+                    "sherpa_onnx",
                     "numpy",
                     "soundfile",
                     "transformers",
                 )
-            if selected_model is ModelId.FAST:
-                modules += ("webrtcvad",)
             for module in modules:
                 if self._dependency_finder(module) is None:
                     errors.append(
                         f"Python dependency is missing: {module}"
                     )
 
-        if check_cuda and spec.backend is ModelBackend.QWEN_CUDA:
+        if check_cuda and spec.backend is ModelBackend.FUNASR_TWO_PASS_CUDA:
             errors.extend(self._check_cuda())
 
         return PreflightResult(tuple(errors))

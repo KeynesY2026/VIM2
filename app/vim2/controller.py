@@ -190,14 +190,21 @@ class AppController:
             self._view.show_error(f"无法开始录音：{exc}")
             return
         self._render()
-        self._view.start_recording_timers(
-            self._settings.max_recording_seconds,
-            target_window,
-            (
+        uses_two_pass = bool(getattr(self._session, "uses_two_pass", False))
+        if uses_two_pass:
+            max_seconds = 0
+            preview_interval_ms = 150
+        else:
+            max_seconds = self._settings.max_recording_seconds or 300
+            preview_interval_ms = (
                 min(500, self._settings.preview_interval_ms)
                 if self._session.uses_live_draft
                 else self._settings.preview_interval_ms
-            ),
+            )
+        self._view.start_recording_timers(
+            max_seconds,
+            target_window,
+            preview_interval_ms,
         )
 
     def request_preview(self) -> None:
@@ -244,7 +251,15 @@ class AppController:
         if self.state is AppState.LIVE_TRANSCRIBING:
             self._machine.transition_to(AppState.RECORDING)
         if result is not None:
-            self._view.show_preview(str(result))
+            show_two_pass = getattr(self._view, "show_two_pass_preview", None)
+            if (
+                bool(getattr(self._session, "uses_two_pass", False))
+                and callable(show_two_pass)
+            ):
+                finalized, pending, active = self._session.latest_two_pass_layers
+                show_two_pass(finalized, pending, active)
+            else:
+                self._view.show_preview(str(result))
         self._after_preview()
 
     def _on_preview_error(self, error: Exception) -> None:

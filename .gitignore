@@ -8,3 +8,5 @@ temp/
 runtime/
 config/hotwords.txt
 local-test-data/
+*.egg-info/
+ARCHIVE/

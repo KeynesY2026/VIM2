@@ -1,10 +1,18 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from vim2.models import ModelId
+
+logger = logging.getLogger(__name__)
+
+_LEGACY_MODEL_IDS = {
+    "qwen3-asr-0.6b-fp16": ModelId.GPU,
+    "qwen3-asr-1.7b-int8": ModelId.GPU,
+}
 
 DEFAULT_HOTKEY = "RightAlt"
 DEFAULT_PREVIEW_INTERVAL_MS = 1_000
@@ -20,7 +28,7 @@ MAX_TAIL_OVERLAP_SECONDS = 15
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    selected_model: ModelId = ModelId.FAST
+    selected_model: ModelId = ModelId.GPU
     hotkey: str = DEFAULT_HOTKEY
     max_recording_seconds: int = 300
     preview_interval_ms: int = DEFAULT_PREVIEW_INTERVAL_MS
@@ -45,17 +53,28 @@ class SettingsRepository:
                 json.loads(self._local_settings_path.read_text(encoding="utf-8"))
             )
 
-        try:
-            model = ModelId(values.get("selected_model", ModelId.FAST))
-        except ValueError as exc:
-            raise ValueError(
-                f"Invalid selected_model: {values.get('selected_model')!r}"
-            ) from exc
+        raw_model = values.get("selected_model", ModelId.GPU)
+        if isinstance(raw_model, str) and raw_model in _LEGACY_MODEL_IDS:
+            model = _LEGACY_MODEL_IDS[raw_model]
+            logger.info(
+                "Migrated legacy GPU model %s to %s", raw_model, model.value
+            )
+        else:
+            try:
+                model = ModelId(raw_model)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid selected_model: {raw_model!r}"
+                ) from exc
 
         max_seconds = values.get("max_recording_seconds", 300)
-        if not isinstance(max_seconds, int) or not 1 <= max_seconds <= 300:
+        if (
+            not isinstance(max_seconds, int)
+            or isinstance(max_seconds, bool)
+            or not (max_seconds == 0 or 1 <= max_seconds <= 300)
+        ):
             raise ValueError(
-                "max_recording_seconds must be an integer from 1 through 300"
+                "max_recording_seconds must be 0 (unlimited) or an integer from 1 through 300"
             )
 
         preview_interval_ms = values.get(

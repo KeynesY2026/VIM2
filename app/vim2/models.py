@@ -8,13 +8,12 @@ from pathlib import Path
 
 class ModelId(StrEnum):
     CPU = "qwen3-asr-0.6b-int8-cpu"
-    FAST = "qwen3-asr-0.6b-fp16"
-    ACCURATE = "qwen3-asr-1.7b-int8"
+    GPU = "fun-asr-nano-2512-gpu"
 
 
 class ModelBackend(StrEnum):
-    QWEN_CUDA = "qwen-cuda"
     SHERPA_ONNX_CPU = "sherpa-onnx-cpu"
+    FUNASR_TWO_PASS_CUDA = "funasr-two-pass-cuda"
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,7 +25,7 @@ class ModelSpec:
     revision: str
     torch_dtype: str
     load_in_8bit: bool
-    backend: ModelBackend = ModelBackend.QWEN_CUDA
+    backend: ModelBackend = ModelBackend.FUNASR_TWO_PASS_CUDA
 
 
 MODEL_SPECS = {
@@ -40,29 +39,20 @@ MODEL_SPECS = {
         load_in_8bit=False,
         backend=ModelBackend.SHERPA_ONNX_CPU,
     ),
-    ModelId.FAST: ModelSpec(
-        model_id=ModelId.FAST,
-        display_name="Qwen3-ASR 0.6B FP16",
-        directory_name="Qwen3-ASR-0.6B",
-        upstream_id="Qwen/Qwen3-ASR-0.6B",
-        revision="5eb144179a02acc5e5ba31e748d22b0cf3e303b0",
-        torch_dtype="float16",
+    ModelId.GPU: ModelSpec(
+        model_id=ModelId.GPU,
+        display_name="Fun-ASR-Nano 2512 (GPU)",
+        directory_name="Fun-ASR-Nano-2512-hf",
+        upstream_id="FunAudioLLM/Fun-ASR-Nano-2512-hf",
+        revision="main",
+        torch_dtype="bfloat16",
         load_in_8bit=False,
-    ),
-    ModelId.ACCURATE: ModelSpec(
-        model_id=ModelId.ACCURATE,
-        display_name="Qwen3-ASR 1.7B INT8",
-        directory_name="Qwen3-ASR-1.7B-INT8",
-        upstream_id="Qwen/Qwen3-ASR-1.7B",
-        revision="7278e1e70fe206f11671096ffdd38061171dd6e5",
-        torch_dtype="float16",
-        load_in_8bit=True,
+        backend=ModelBackend.FUNASR_TWO_PASS_CUDA,
     ),
 }
 
 _REQUIRED_METADATA = (
     "config.json",
-    "preprocessor_config.json",
     "tokenizer_config.json",
 )
 
@@ -78,7 +68,7 @@ _REQUIRED_SHERPA_FILES = (
 
 def validate_model_directory(
     model_dir: Path,
-    backend: ModelBackend = ModelBackend.QWEN_CUDA,
+    backend: ModelBackend = ModelBackend.FUNASR_TWO_PASS_CUDA,
 ) -> list[str]:
     if backend is ModelBackend.SHERPA_ONNX_CPU:
         return [

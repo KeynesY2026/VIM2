@@ -64,6 +64,7 @@ class AudioRecorder:
         self._sample_rate = sample_rate
         self._stream: Any | None = None
         self._chunks: list[np.ndarray] = []
+        self._base_frame = 0
         self._captured_frames = 0
         self._status_errors: list[str] = []
         self._lock = threading.Lock()
@@ -187,6 +188,7 @@ class AudioRecorder:
             if self._stream is not None or self._sealing or self._sealed:
                 raise RuntimeError("A recording is already in progress")
             self._chunks = []
+            self._base_frame = 0
             self._captured_frames = 0
             self._status_errors = []
             self._accepting_audio = True
@@ -329,8 +331,10 @@ class AudioRecorder:
 
         with self._lock:
             chunks = list(self._chunks)
+            base_frame = self._base_frame
             warnings = tuple(self._status_errors)
             self._chunks = []
+            self._base_frame = 0
             self._captured_frames = 0
             self._status_errors = []
             self._sealed = False
@@ -347,7 +351,91 @@ class AudioRecorder:
                 len(warnings),
                 "; ".join(dict.fromkeys(warnings)),
             )
-        return AudioArtifact(samples, self._sample_rate, warnings)
+        return AudioArtifact(
+            samples, self._sample_rate, warnings, start_frame=base_frame
+        )
+
+    @property
+    def captured_frames(self) -> int:
+        with self._lock:
+            return self._captured_frames
+
+    @property
+    def base_frame(self) -> int:
+        with self._lock:
+            return self._base_frame
+
+    def release_before(self, frame_index: int) -> int:
+        """Drop whole chunks strictly preceding frame_index to bound RAM."""
+        if frame_index < 0:
+            raise ValueError("frame_index must be non-negative")
+        with self._lock:
+            if frame_index <= self._base_frame:
+                return self._base_frame
+            dropped_chunks = 0
+            cursor = self._base_frame
+            for chunk in self._chunks:
+                chunk_end = cursor + len(chunk)
+                if chunk_end <= frame_index:
+                    dropped_chunks += 1
+                    cursor = chunk_end
+                else:
+                    break
+            if dropped_chunks:
+                del self._chunks[:dropped_chunks]
+                self._base_frame = cursor
+            return self._base_frame
+
+    def read_range(self, start_frame: int, end_frame: int) -> AudioArtifact:
+        """Read global [start_frame, end_frame) without concatenating under lock.
+
+        Allowed while recording or after seal() so two-pass finalization can
+        drain any remaining tail frames before stop() clears the buffer.
+        """
+        if start_frame < 0 or end_frame < start_frame:
+            raise ValueError("Invalid frame range")
+        with self._lock:
+            if self._stream is None and not self._sealed and not self._sealing:
+                raise RuntimeError("No recording is in progress")
+            if start_frame < self._base_frame:
+                raise ValueError(
+                    f"Requested frame {start_frame} was already released "
+                    f"(base_frame={self._base_frame})"
+                )
+            if end_frame > self._captured_frames:
+                raise ValueError(
+                    f"Requested end_frame {end_frame} exceeds captured_frames "
+                    f"({self._captured_frames})"
+                )
+            if start_frame == end_frame:
+                return AudioArtifact(
+                    np.empty(0, dtype=np.float32),
+                    self._sample_rate,
+                    start_frame=start_frame,
+                )
+            selected: list[np.ndarray] = []
+            cursor = self._base_frame
+            first_offset = 0
+            for chunk in self._chunks:
+                chunk_len = len(chunk)
+                chunk_end = cursor + chunk_len
+                if chunk_end <= start_frame:
+                    cursor = chunk_end
+                    continue
+                if cursor >= end_frame:
+                    break
+                if not selected:
+                    first_offset = start_frame - cursor
+                selected.append(chunk)
+                cursor = chunk_end
+        joined = self._join_chunks(selected)
+        needed = end_frame - start_frame
+        sliced = joined[first_offset : first_offset + needed]
+        return AudioArtifact(
+            sliced,
+            self._sample_rate,
+            start_frame=start_frame,
+        )
 
     def snapshot(self, max_seconds: int | None = None) -> AudioArtifact:
         if max_seconds is not None and max_seconds <= 0:
@@ -452,6 +540,7 @@ class AudioRecorder:
         finally:
             with self._lock:
                 self._chunks = []
+                self._base_frame = 0
                 self._captured_frames = 0
                 self._status_errors = []
                 self._sealed = False

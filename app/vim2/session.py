@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import traceback
 from datetime import datetime, timezone
@@ -23,6 +24,11 @@ from vim2.transcript import (
     StableCheckpoint,
     StablePrefixTracker,
     merge_stable_tail,
+)
+from vim2.two_pass import (
+    SegmentRecord,
+    SegmentStateStore,
+    UtteranceSegmenter,
 )
 
 MAX_TAIL_RATIO = 0.70
@@ -94,6 +100,7 @@ class VoiceSession:
         tail_overlap_seconds: int = 5,
         preview_window_seconds: int | None = None,
         text_postprocessor: TextPostProcessor | None = None,
+        draft_dir: Path | None = None,
     ) -> None:
         self._machine = state_machine
         self._recorder = recorder
@@ -118,6 +125,15 @@ class VoiceSession:
         self._text_postprocessor = (
             text_postprocessor or TextPostProcessingPipeline()
         )
+        self._segmenter = UtteranceSegmenter()
+        self._segment_store = SegmentStateStore(draft_dir=draft_dir)
+        self._two_pass_session_id = 0
+        self._pass1_cursor = 0
+        self._two_pass_queue: queue.Queue[SegmentRecord | None] | None = None
+        self._two_pass_worker: threading.Thread | None = None
+        self._two_pass_cancel = threading.Event()
+        self._two_pass_active = False
+        self._two_pass_retry_pending = False
 
     @property
     def state(self) -> AppState:
@@ -131,6 +147,14 @@ class VoiceSession:
     def uses_live_draft(self) -> bool:
         return getattr(self._recognizer, "supports_live_draft", False)
 
+    @property
+    def uses_two_pass(self) -> bool:
+        return bool(getattr(self._recognizer, "supports_two_pass", False))
+
+    @property
+    def latest_two_pass_layers(self) -> tuple[str, str, str]:
+        return self._segment_store.render_layers()
+
     def _reset_live_draft(self) -> None:
         if self.uses_live_draft:
             self._recognizer.reset_live_draft()
@@ -138,8 +162,11 @@ class VoiceSession:
     def start(self, *, target_window: int, model_id: ModelId) -> None:
         if self.state is not AppState.READY:
             raise RuntimeError(f"Cannot start recording while {self.state.value}")
-        if self.uses_live_draft:
-            policy: DraftPreviewPolicy | None = DraftPreviewPolicy()
+        two_pass = self.uses_two_pass
+        if two_pass:
+            policy: DraftPreviewPolicy | None = None
+        elif self.uses_live_draft:
+            policy = DraftPreviewPolicy()
         elif callable(getattr(self._recorder, "snapshot_since", None)):
             policy = CpuPreviewPolicy()
         else:
@@ -154,7 +181,11 @@ class VoiceSession:
         self._target_window = target_window
         self._model_id = model_id
         self._warnings = ()
-        if policy is not None:
+        self._two_pass_retry_pending = False
+        self._two_pass_active = two_pass
+        if two_pass:
+            self._start_two_pass_pipeline()
+        elif policy is not None:
             policy_label = (
                 "GPU preview policy" if self.uses_live_draft else "Preview policy"
             )
@@ -208,6 +239,8 @@ class VoiceSession:
             raise RuntimeError("No recording is in progress")
         if not self._capture_sealed:
             self.seal(manage_state=manage_state)
+        if self._two_pass_active:
+            return self._stop_two_pass(manage_state=manage_state)
         try:
             artifact = self._recorder.stop()
         except (OSError, RuntimeError):
@@ -233,6 +266,8 @@ class VoiceSession:
             raise RuntimeError("There is no failed recognition to retry")
         if manage_state and not self._shutting_down:
             self._machine.transition_to(AppState.FINALIZING)
+        if self._two_pass_retry_pending:
+            return self._retry_two_pass(manage_state=manage_state)
         self._reset_live_draft()
         return self._recognize_pending(
             allow_tail=False, manage_state=manage_state
@@ -298,6 +333,18 @@ class VoiceSession:
         )
         if self.state not in valid_states or self._model_id is None:
             raise RuntimeError("No recording is in progress")
+        if self._two_pass_active:
+            if manage_state:
+                self._machine.transition_to(AppState.LIVE_TRANSCRIBING)
+            try:
+                return self._step_two_pass_preview()
+            finally:
+                if (
+                    manage_state
+                    and not self._shutting_down
+                    and self.state is AppState.LIVE_TRANSCRIBING
+                ):
+                    self._machine.transition_to(AppState.RECORDING)
         policy = self._preview_policy
         approved = self._preview_policy_approved
         self._preview_policy_approved = False
@@ -553,6 +600,11 @@ class VoiceSession:
     def cancel(self) -> None:
         self._preview_policy_approved = False
         self._reset_live_draft()
+        if self._two_pass_active:
+            self._cancel_two_pass_pipeline()
+        elif self._two_pass_retry_pending:
+            self._segment_store.cancel_session()
+        self._two_pass_retry_pending = False
         if self.state is AppState.RECORDING:
             self._recorder.cancel()
             self._capture_sealed = False
@@ -567,6 +619,9 @@ class VoiceSession:
     def begin_shutdown(self) -> None:
         self._shutting_down = True
         self._preview_policy_approved = False
+        if self._two_pass_active:
+            self._cancel_two_pass_pipeline()
+        self._two_pass_retry_pending = False
         if self.state in {AppState.RECORDING, AppState.LIVE_TRANSCRIBING}:
             self._recorder.cancel()
             self._capture_sealed = False
@@ -574,6 +629,7 @@ class VoiceSession:
     def finish_shutdown(self) -> None:
         self._shutting_down = True
         self._preview_policy_approved = False
+        self._two_pass_retry_pending = False
         self._failure_details = None
         if self._pending_audio is not None:
             self._recorder.discard(self._pending_audio)
@@ -582,3 +638,300 @@ class VoiceSession:
     def shutdown(self) -> None:
         self.begin_shutdown()
         self.finish_shutdown()
+
+    def _start_two_pass_pipeline(self) -> None:
+        cancel_event = threading.Event()
+        self._two_pass_cancel = cancel_event
+        self._two_pass_retry_pending = False
+        self._segmenter.reset()
+        self._pass1_cursor = 0
+        self._two_pass_session_id = self._segment_store.start_session()
+        preview_engine = getattr(self._recognizer, "preview_engine", None)
+        if preview_engine is not None:
+            preview_engine.reset_session()
+        self._two_pass_queue = queue.Queue()
+        session_id = self._two_pass_session_id
+        self._two_pass_worker = threading.Thread(
+            target=self._run_two_pass_worker,
+            args=(session_id, self._two_pass_queue, cancel_event),
+            name=f"VIM2-Pass2-{session_id}",
+            daemon=True,
+        )
+        self._two_pass_worker.start()
+
+    def _step_two_pass_preview(self) -> str:
+        end_frame = getattr(self._recorder, "captured_frames", 0)
+        if end_frame > self._pass1_cursor and callable(
+            getattr(self._recorder, "read_range", None)
+        ):
+            delta = self._recorder.read_range(self._pass1_cursor, end_frame)
+            try:
+                self._consume_two_pass_chunk(delta)
+            finally:
+                self._recorder.discard(delta)
+            self._pass1_cursor = end_frame
+        finalized, pending, active = self._segment_store.render_layers()
+        return f"{finalized}{pending}{active}"
+
+    def _consume_two_pass_chunk(self, delta: AudioArtifact) -> None:
+        if delta.frame_count == 0:
+            return
+        preview_engine = getattr(self._recognizer, "preview_engine", None)
+        # Process in bounded 64ms subchunks (1024 samples at 16kHz) so VAD silence
+        # transitions are never smeared across multi-second bursts or Stop tails.
+        subchunk_frames = max(1, int(delta.sample_rate * 0.064))
+        for offset in range(0, delta.frame_count, subchunk_frames):
+            sub = delta.samples[offset : offset + subchunk_frames]
+            sub_start = delta.start_frame + offset
+            if preview_engine is not None:
+                step = preview_engine.accept_chunk(sub)
+                text = step.text
+                is_speech = step.is_speech
+                is_endpoint = step.is_endpoint
+            else:
+                rms = float((sub.astype("float64") ** 2).mean() ** 0.5)
+                text = ""
+                is_speech = rms >= 0.002
+                is_endpoint = False
+            self._segment_store.set_active_preview(self._two_pass_session_id, text)
+            span = self._segmenter.feed(
+                sub,
+                start_frame=sub_start,
+                is_speech=is_speech,
+                preview_text=text,
+                is_endpoint=is_endpoint,
+            )
+            if span is not None:
+                if preview_engine is not None:
+                    preview_engine.reset_utterance()
+                logging.getLogger(__name__).info(
+                    "Two-pass segment emitted: start=%.2fs end=%.2fs forced=%s",
+                    span.start_frame / delta.sample_rate,
+                    span.end_frame / delta.sample_rate,
+                    span.forced_split,
+                )
+                self._enqueue_two_pass_span(span)
+
+    def _enqueue_two_pass_span(self, span) -> None:
+        if self._two_pass_queue is None:
+            return
+        if self._segment_store.queued_count() >= 4:
+            merged = self._segment_store.merge_oldest_queued(
+                self._two_pass_session_id, max_frames=16_000 * 20
+            )
+            if merged is not None:
+                self._two_pass_queue.put(merged)
+        record = self._segment_store.add_segment(self._two_pass_session_id, span)
+        if record is not None:
+            self._two_pass_queue.put(record)
+
+    def _run_two_pass_worker(
+        self,
+        session_id: int,
+        work_queue: queue.Queue[SegmentRecord | None],
+        cancel_event: threading.Event,
+    ) -> None:
+        transcribe_segment = getattr(
+            self._recognizer, "transcribe_segment", self._recognizer.transcribe
+        )
+        while True:
+            item = work_queue.get()
+            if item is None:
+                return
+            if cancel_event.is_set() or session_id != self._segment_store.session_id:
+                continue
+            if not self._segment_store.mark_refining(item.key):
+                continue
+            try:
+                audio = self._recorder.read_range(item.start_frame, item.end_frame)
+            except (RuntimeError, ValueError) as exc:
+                self._segment_store.mark_failed(item.key, str(exc))
+                continue
+            t_refine = monotonic()
+            try:
+                text = transcribe_segment(
+                    audio,
+                    self._model_id or ModelId.GPU,
+                    cancel_event=cancel_event,
+                )
+            except TranscriptionCancelled:
+                return
+            except RECOGNITION_ERRORS as exc:
+                self._segment_store.mark_failed(item.key, str(exc))
+                continue
+            finally:
+                self._recorder.discard(audio)
+
+            logging.getLogger(__name__).info(
+                "Two-pass segment refined: id=%d dur=%.2fs refine=%.2fs chars=%d",
+                item.key.segment_id,
+                audio.duration_seconds,
+                monotonic() - t_refine,
+                len(text),
+            )
+            if self._segment_store.mark_finalized(item.key, text):
+                self._release_safe_pcm()
+
+    def _release_safe_pcm(self) -> None:
+        release_before = getattr(self._recorder, "release_before", None)
+        if not callable(release_before):
+            return
+        safe_frame = self._segment_store.safe_release_frame(
+            pass1_cursor=self._pass1_cursor,
+            pre_roll_frames=self._segmenter.pre_roll_frames,
+            active_start_frame=self._segmenter.active_start_frame,
+        )
+        if safe_frame > 0:
+            release_before(safe_frame)
+
+    def _stop_two_pass(self, *, manage_state: bool) -> str:
+        if manage_state and not self._shutting_down:
+            self._machine.transition_to(AppState.FINALIZING)
+        end_frame = getattr(self._recorder, "captured_frames", 0)
+        if end_frame > self._pass1_cursor and callable(
+            getattr(self._recorder, "read_range", None)
+        ):
+            tail = self._recorder.read_range(self._pass1_cursor, end_frame)
+            try:
+                self._consume_two_pass_chunk(tail)
+            finally:
+                self._recorder.discard(tail)
+            self._pass1_cursor = end_frame
+        preview_engine = getattr(self._recognizer, "preview_engine", None)
+        if preview_engine is not None:
+            flushed = preview_engine.flush()
+            if flushed:
+                self._segment_store.set_active_preview(
+                    self._two_pass_session_id, flushed
+                )
+        final_span = self._segmenter.flush(end_frame)
+        if final_span is not None:
+            self._enqueue_two_pass_span(final_span)
+        else:
+            # Fallback: never silently drop uncovered non-silent audio (first OR trailing short speech)
+            from vim2.two_pass import SegmentSpan
+
+            base = getattr(self._recorder, "base_frame", 0)
+            uncovered_start = max(base, self._segment_store.last_covered_frame())
+            if end_frame > uncovered_start:
+                chunk_frames = 16_000 * 18
+                read_range = getattr(self._recorder, "read_range", None)
+                for seg_start in range(uncovered_start, end_frame, chunk_frames):
+                    seg_end = min(end_frame, seg_start + chunk_frames)
+                    if seg_end <= seg_start:
+                        continue
+                    if callable(read_range):
+                        probe = read_range(seg_start, seg_end)
+                        has_signal = self._has_speech_energy(
+                            probe.samples, probe.sample_rate
+                        )
+                        self._recorder.discard(probe)
+                        if not has_signal:
+                            continue
+                    self._enqueue_two_pass_span(
+                        SegmentSpan(
+                            start_frame=seg_start,
+                            end_frame=seg_end,
+                            preview_text="",
+                            forced_split=False,
+                        )
+                    )
+        if self._two_pass_queue is not None:
+            self._two_pass_queue.put(None)
+        if self._two_pass_worker is not None:
+            self._two_pass_worker.join()
+            self._two_pass_worker = None
+        self._two_pass_queue = None
+
+        failed = self._segment_store.failed_records()
+        artifact = self._recorder.stop()
+        self._capture_sealed = False
+        self._warnings = artifact.warnings
+        self._two_pass_active = False
+
+        if failed or self._segment_store.has_incomplete():
+            self._pending_audio = artifact
+            self._two_pass_retry_pending = True
+            message = (
+                failed[0].error
+                if failed and failed[0].error
+                else "Two-pass refinement did not complete for all segments"
+            )
+            self._failure_details = {
+                "schema_version": 1,
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+                "model_id": (self._model_id or ModelId.GPU).value,
+                "recognizer": self._recognizer.debug_context(),
+                "error": {
+                    "type": "TwoPassSegmentError",
+                    "message": message,
+                    "failed_segments": [rec.key.segment_id for rec in failed],
+                },
+            }
+            if manage_state and not self._shutting_down:
+                self._machine.transition_to(AppState.RETRY_PENDING)
+            raise FinalRecognitionError(message)
+
+        text = self._segment_store.finalized_text()
+        logging.getLogger(__name__).info(
+            "Two-pass finalized: frames=%d chars=%d", end_frame, len(text)
+        )
+        self._pending_audio = artifact
+        result = self._complete(text, manage_state=manage_state)
+        self._segment_store.cleanup_draft(self._two_pass_session_id)
+        return result
+
+    def _retry_two_pass(self, *, manage_state: bool) -> str:
+        if self._pending_audio is None:
+            raise RuntimeError("There is no failed recording to retry")
+        artifact = self._pending_audio
+        transcribe_segment = getattr(
+            self._recognizer, "transcribe_segment", self._recognizer.transcribe
+        )
+        for rec in self._segment_store.failed_records():
+            rel_start = max(0, rec.start_frame - artifact.start_frame)
+            rel_end = min(artifact.frame_count, rec.end_frame - artifact.start_frame)
+            segment_audio = AudioArtifact(
+                artifact.samples[rel_start:rel_end],
+                artifact.sample_rate,
+                start_frame=rec.start_frame,
+            )
+            try:
+                text = transcribe_segment(
+                    segment_audio, self._model_id or ModelId.GPU
+                )
+            except RECOGNITION_ERRORS as exc:
+                self._segment_store.mark_failed(rec.key, str(exc))
+                if manage_state and not self._shutting_down:
+                    self._machine.transition_to(AppState.RETRY_PENDING)
+                raise FinalRecognitionError(str(exc)) from exc
+            rec.status = rec.status.__class__.REFINING
+            self._segment_store.mark_finalized(rec.key, text)
+
+        self._two_pass_retry_pending = False
+        full_text = self._segment_store.finalized_text()
+        result = self._complete(full_text, manage_state=manage_state)
+        self._segment_store.cleanup_draft(self._two_pass_session_id)
+        return result
+
+    def _cancel_two_pass_pipeline(self) -> None:
+        self._two_pass_cancel.set()
+        self._segment_store.cancel_session()
+        if self._two_pass_queue is not None:
+            self._two_pass_queue.put(None)
+        if self._two_pass_worker is not None:
+            self._two_pass_worker.join(timeout=5.0)
+            self._two_pass_worker = None
+        self._two_pass_queue = None
+        self._two_pass_active = False
+
+    @staticmethod
+    def _has_speech_energy(samples, sample_rate: int, *, rms_threshold: float = 0.004) -> bool:
+        if samples.size == 0:
+            return False
+        win = max(1, int(sample_rate * 0.064))
+        for start in range(0, samples.size, win):
+            chunk = samples[start : start + win].astype("float64")
+            if float((chunk * chunk).mean() ** 0.5) >= rms_threshold:
+                return True
+        return False

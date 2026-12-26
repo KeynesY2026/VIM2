@@ -35,14 +35,13 @@ def test_preflight_reports_missing_selected_model(tmp_path: Path) -> None:
     checker = PreflightChecker(paths, python_version=(3, 13, 0))
 
     result = checker.check(
-        ModelId.FAST, check_cuda=False, check_runtime=False
+        ModelId.GPU, check_cuda=False, check_runtime=False
     )
 
     assert not result.ok
     assert result.errors == (
-        f"Model is incomplete: {paths.models_dir / MODEL_SPECS[ModelId.FAST].directory_name}",
+        f"Model is incomplete: {paths.models_dir / MODEL_SPECS[ModelId.GPU].directory_name}",
         "missing model file: config.json",
-        "missing model file: preprocessor_config.json",
         "missing model file: tokenizer_config.json",
         "missing model weights",
     )
@@ -53,11 +52,11 @@ def test_preflight_accepts_complete_portable_model_without_cuda_probe(
 ) -> None:
     paths = AppPaths.from_root(tmp_path)
     _create_minimal_model(
-        paths.models_dir / MODEL_SPECS[ModelId.FAST].directory_name
+        paths.models_dir / MODEL_SPECS[ModelId.GPU].directory_name
     )
 
     result = PreflightChecker(paths, python_version=(3, 13, 0)).check(
-        ModelId.FAST, check_cuda=False, check_runtime=False
+        ModelId.GPU, check_cuda=False, check_runtime=False
     )
 
     assert result.ok
@@ -69,7 +68,7 @@ def test_preflight_rejects_unsupported_python_version(tmp_path: Path) -> None:
     checker = PreflightChecker(paths, python_version=(3, 14, 0))
 
     result = checker.check(
-        ModelId.FAST, check_cuda=False, check_runtime=False
+        ModelId.GPU, check_cuda=False, check_runtime=False
     )
 
     assert result.errors[0] == (
@@ -82,7 +81,7 @@ def test_preflight_reports_missing_portable_dependencies(
 ) -> None:
     paths = AppPaths.from_root(tmp_path)
     _create_minimal_model(
-        paths.models_dir / MODEL_SPECS[ModelId.FAST].directory_name
+        paths.models_dir / MODEL_SPECS[ModelId.GPU].directory_name
     )
     checker = PreflightChecker(
         paths,
@@ -90,17 +89,16 @@ def test_preflight_reports_missing_portable_dependencies(
         dependency_finder=lambda name: object() if name == "torch" else None,
     )
 
-    result = checker.check(ModelId.FAST, check_cuda=False)
+    result = checker.check(ModelId.GPU, check_cuda=False)
 
     assert result.errors == (
+        "Python dependency is missing: torchaudio",
         "Python dependency is missing: PySide6",
-        "Python dependency is missing: qwen_asr",
         "Python dependency is missing: sounddevice",
-        "Python dependency is missing: bitsandbytes",
+        "Python dependency is missing: sherpa_onnx",
         "Python dependency is missing: numpy",
         "Python dependency is missing: soundfile",
         "Python dependency is missing: transformers",
-        "Python dependency is missing: webrtcvad",
     )
 
 
@@ -127,17 +125,19 @@ def test_cpu_preflight_requires_sherpa_but_not_cuda_runtime(
     )
 
 
-def test_vad_is_required_only_for_gpu_fast_preview(tmp_path: Path) -> None:
+def test_torchaudio_is_required_only_for_gpu_two_pass(tmp_path: Path) -> None:
     paths = AppPaths.from_root(tmp_path)
-    for model_id in (ModelId.FAST, ModelId.ACCURATE):
-        _create_minimal_model(
-            paths.models_dir / MODEL_SPECS[model_id].directory_name
-        )
+    _create_minimal_model(
+        paths.models_dir / MODEL_SPECS[ModelId.GPU].directory_name
+    )
+    _create_minimal_cpu_model(
+        paths.models_dir / MODEL_SPECS[ModelId.CPU].directory_name
+    )
     checker = PreflightChecker(
         paths, python_version=(3, 13, 0),
-        dependency_finder=lambda name: None if name == "webrtcvad" else object(),
+        dependency_finder=lambda name: None if name == "torchaudio" else object(),
     )
-    assert checker.check(ModelId.FAST, check_cuda=False).errors == (
-        "Python dependency is missing: webrtcvad",
+    assert checker.check(ModelId.GPU, check_cuda=False).errors == (
+        "Python dependency is missing: torchaudio",
     )
-    assert checker.check(ModelId.ACCURATE, check_cuda=False).ok
+    assert checker.check(ModelId.CPU, check_cuda=False).ok

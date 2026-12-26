@@ -93,7 +93,7 @@ def test_acceptance_thresholds_and_model_comparison_are_enforced() -> None:
     )
 
     failures = evaluate_acceptance(
-        {ModelId.FAST: fast, ModelId.ACCURATE: accurate}
+        {ModelId.CPU: fast, ModelId.GPU: accurate}
     )
 
     assert any("CER must not exceed" in failure for failure in failures)

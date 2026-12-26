@@ -489,7 +489,7 @@ def test_live_transcribing_updates_intermediate_preview() -> None:
         target_window=123,
         preview_interval_ms=1_000,
     )
-    view.render_state(AppState.LIVE_TRANSCRIBING, model_id=ModelId.FAST)
+    view.render_state(AppState.LIVE_TRANSCRIBING, model_id=ModelId.GPU)
 
     view.show_preview("实时转录结果")
 
@@ -526,7 +526,7 @@ def test_finalizing_shows_recognizing_state_with_latest_preview() -> None:
     )
     view.show_preview("这是最新识别出来的文字")
 
-    view.render_state(AppState.FINALIZING, model_id=ModelId.FAST)
+    view.render_state(AppState.FINALIZING, model_id=ModelId.GPU)
 
     dot = view.overlay._dot.grab().toImage().pixelColor(5, 5)
 
@@ -542,7 +542,7 @@ def test_tray_menu_reflects_state_and_selected_model() -> None:
     _app()
     view = DesktopView()
 
-    view.render_state(AppState.READY, model_id=ModelId.FAST)
+    view.render_state(AppState.READY, model_id=ModelId.GPU)
 
     assert view.tray.toolTip() == "VIM2 - Ready"
     assert "开始录音" not in [
@@ -551,14 +551,14 @@ def test_tray_menu_reflects_state_and_selected_model() -> None:
     assert "停止录音" not in [
         action.text() for action in view.menu.actions()
     ]
-    assert view.fast_model_action.isChecked()
-    assert view.fast_model_action.isEnabled()
+    assert view.gpu_model_action.isChecked()
+    assert view.gpu_model_action.isEnabled()
 
     view.render_state(
-        AppState.FINALIZING, model_id=ModelId.FAST
+        AppState.FINALIZING, model_id=ModelId.GPU
     )
 
-    assert not view.fast_model_action.isEnabled()
+    assert not view.gpu_model_action.isEnabled()
 
 
 @pytest.mark.parametrize(
@@ -615,24 +615,39 @@ def test_tray_menu_supports_cpu_model() -> None:
 
     view.render_state(AppState.READY, model_id=ModelId.CPU)
 
+    assert view.model_menu.title() == "模型：Qwen3-ASR 0.6B INT8 (CPU)"
     assert view.cpu_model_action.text() == "CPU：Qwen3-ASR 0.6B INT8"
     assert view.cpu_model_action.isChecked()
-    assert not view.fast_model_action.isChecked()
-    assert not view.accurate_model_action.isChecked()
+    assert not view.gpu_model_action.isChecked()
+
+
+def test_unlimited_recording_timer_and_three_layer_preview() -> None:
+    _app()
+    view = DesktopView()
+
+    view.start_recording_timers(0, target_window=1, preview_interval_ms=150)
+    assert not view._max_timer.isActive()
+    assert view._preview_timer.interval() == 150
+
+    view.show_two_pass_preview("第一句。", "第二句", "正在说")
+    assert view.overlay.current_preview == "第一句。第二句正在说"
+    assert "第一句。" in view.overlay.displayed_text
+    assert "正在说" in view.overlay.displayed_text
+    view.stop_recording_timers()
 
 
 def test_tray_menu_exposes_hotword_file_and_ready_only_reload() -> None:
     _app()
     view = DesktopView()
 
-    view.render_state(AppState.READY, model_id=ModelId.FAST)
+    view.render_state(AppState.READY, model_id=ModelId.GPU)
 
     assert view.open_hotwords_action.text() == "打开热词文件"
     assert view.reload_hotwords_action.text() == "重新加载热词"
     assert view.open_hotwords_action.isEnabled()
     assert view.reload_hotwords_action.isEnabled()
 
-    view.render_state(AppState.RECORDING, model_id=ModelId.FAST)
+    view.render_state(AppState.RECORDING, model_id=ModelId.GPU)
 
     assert view.open_hotwords_action.isEnabled()
     assert not view.reload_hotwords_action.isEnabled()
@@ -717,10 +732,10 @@ def test_identical_error_notifies_again_once_the_balloon_expired(
 def test_ready_state_parks_loading_overlay_off_screen() -> None:
     _app()
     view = DesktopView()
-    view.render_state(AppState.MODEL_LOADING, ModelId.FAST)
+    view.render_state(AppState.MODEL_LOADING, ModelId.GPU)
     assert view.overlay.isVisible()
 
-    view.render_state(AppState.READY, ModelId.FAST)
+    view.render_state(AppState.READY, ModelId.GPU)
     QTest.qWait(250)
 
     assert view.overlay.isVisible()
@@ -748,9 +763,9 @@ def test_render_state_skips_redundant_icon_and_microphone_menu_rebuilds(
     recorder = AudioRecorder(sounddevice=backend)
     view = DesktopView()
     view.bind_microphones(recorder)
-    view.render_state(AppState.READY, ModelId.FAST)
+    view.render_state(AppState.READY, ModelId.GPU)
     recorder.start()
-    view.render_state(AppState.RECORDING, ModelId.FAST)
+    view.render_state(AppState.RECORDING, ModelId.GPU)
 
     icon_updates = []
     original_set_icon = view.tray.setIcon
@@ -767,9 +782,9 @@ def test_render_state_skips_redundant_icon_and_microphone_menu_rebuilds(
         lambda: menu_clears.append(True) or original_clear(),
     )
 
-    view.render_state(AppState.LIVE_TRANSCRIBING, ModelId.FAST)
-    view.render_state(AppState.RECORDING, ModelId.FAST)
-    view.render_state(AppState.LIVE_TRANSCRIBING, ModelId.FAST)
+    view.render_state(AppState.LIVE_TRANSCRIBING, ModelId.GPU)
+    view.render_state(AppState.RECORDING, ModelId.GPU)
+    view.render_state(AppState.LIVE_TRANSCRIBING, ModelId.GPU)
 
     assert icon_updates == []
     assert menu_clears == []

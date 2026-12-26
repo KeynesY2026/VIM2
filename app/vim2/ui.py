@@ -207,8 +207,54 @@ class VoiceOverlay(QWidget):
 
     def set_recording(self, *, preview: str) -> None:
         self.current_preview = preview
+        self._plain_preview = self._tail(preview)
         self._status.setText("正在录音")
-        self._preview.setText(self._tail(preview))
+        self._preview.setTextFormat(Qt.TextFormat.PlainText)
+        self._preview.setText(self._plain_preview)
+        self._dot.set_color(QColor(230, 60, 60))
+        self._resize_to_content()
+        if not self._pulse_timer.isActive():
+            self._pulse_timer.start()
+
+    def set_two_pass_preview(
+        self, finalized: str, pending: str, active: str
+    ) -> None:
+        import html
+
+        combined = f"{finalized}{pending}{active}"
+        self.current_preview = combined
+        self._status.setText("正在录音")
+        limit = 84
+        if len(combined) > limit:
+            overflow = len(combined) - limit
+            prefix = "…"
+            if overflow < len(finalized):
+                f_disp = finalized[overflow:]
+                p_disp = pending
+                a_disp = active
+            elif overflow < len(finalized) + len(pending):
+                f_disp = ""
+                p_disp = pending[overflow - len(finalized) :]
+                a_disp = active
+            else:
+                f_disp = ""
+                p_disp = ""
+                a_disp = active[overflow - len(finalized) - len(pending) :]
+        else:
+            prefix = ""
+            f_disp, p_disp, a_disp = finalized, pending, active
+        self._plain_preview = f"{prefix}{f_disp}{p_disp}{a_disp}"
+        parts = [html.escape(prefix)] if prefix else []
+        if f_disp:
+            parts.append(f"<span style='color:#FFFFFF;'>{html.escape(f_disp)}</span>")
+        if p_disp:
+            parts.append(f"<span style='color:#CBD5E1;'>{html.escape(p_disp)}</span>")
+        if a_disp:
+            parts.append(
+                f"<span style='color:#94A3B8;font-style:italic;'>{html.escape(a_disp)}</span>"
+            )
+        self._preview.setTextFormat(Qt.TextFormat.RichText)
+        self._preview.setText("".join(parts))
         self._dot.set_color(QColor(230, 60, 60))
         self._resize_to_content()
         if not self._pulse_timer.isActive():
@@ -216,8 +262,10 @@ class VoiceOverlay(QWidget):
 
     def set_message(self, title: str, detail: str = "") -> None:
         self.current_preview = detail
+        self._plain_preview = self._tail(detail)
         self._status.setText(title)
-        self._preview.setText(self._tail(detail))
+        self._preview.setTextFormat(Qt.TextFormat.PlainText)
+        self._preview.setText(self._plain_preview)
         self._dot.set_color(QColor(230, 180, 30))
         self._pulse_timer.stop()
         self._dot.set_pulse_opacity(1.0)
@@ -264,7 +312,7 @@ class VoiceOverlay(QWidget):
             self._status.text()
         )
         preview_width = self._preview.fontMetrics().horizontalAdvance(
-            self._preview.text()
+            getattr(self, "_plain_preview", self._preview.text())
         )
         content_width = 50 + status_width
         if self._preview.text():
@@ -379,23 +427,19 @@ class DesktopView:
         self.menu = QMenu()
         self.status_action = QAction("VIM2：启动中")
         self.status_action.setEnabled(False)
-        self.model_menu = self.menu.addMenu("识别模型")
+        self.model_menu = self.menu.addMenu("模型：待加载")
         self.microphone_menu = self.menu.addMenu("麦克风：待检测")
         self._recorder: AudioRecorder | None = None
         self._microphone_selection_enabled = False
         self.cpu_model_action = QAction(
             "CPU：Qwen3-ASR 0.6B INT8", self.model_menu
         )
-        self.fast_model_action = QAction(
-            "快速：Qwen3-ASR 0.6B FP16", self.model_menu
-        )
-        self.accurate_model_action = QAction(
-            "高精度：Qwen3-ASR 1.7B INT8", self.model_menu
+        self.gpu_model_action = QAction(
+            "GPU：Fun-ASR-Nano 2512", self.model_menu
         )
         for action in (
             self.cpu_model_action,
-            self.fast_model_action,
-            self.accurate_model_action,
+            self.gpu_model_action,
         ):
             action.setCheckable(True)
         self.open_hotwords_action = QAction("打开热词文件")
@@ -407,8 +451,7 @@ class DesktopView:
         self.menu.addSeparator()
         self.model_menu.addAction(self.cpu_model_action)
         self.model_menu.addSeparator()
-        self.model_menu.addAction(self.fast_model_action)
-        self.model_menu.addAction(self.accurate_model_action)
+        self.model_menu.addAction(self.gpu_model_action)
         self.menu.addSeparator()
         self.menu.addAction(self.open_hotwords_action)
         self.menu.addAction(self.reload_hotwords_action)
@@ -454,11 +497,8 @@ class DesktopView:
         self.cpu_model_action.triggered.connect(
             lambda: controller.switch_model(ModelId.CPU)
         )
-        self.fast_model_action.triggered.connect(
-            lambda: controller.switch_model(ModelId.FAST)
-        )
-        self.accurate_model_action.triggered.connect(
-            lambda: controller.switch_model(ModelId.ACCURATE)
+        self.gpu_model_action.triggered.connect(
+            lambda: controller.switch_model(ModelId.GPU)
         )
         self.open_hotwords_action.triggered.connect(
             controller.open_hotwords_file
@@ -572,16 +612,17 @@ class DesktopView:
             self.model_menu.setEnabled(capabilities.can_switch_model)
             for action in (
                 self.cpu_model_action,
-                self.fast_model_action,
-                self.accurate_model_action,
+                self.gpu_model_action,
             ):
                 action.setEnabled(capabilities.can_switch_model)
             self.reload_hotwords_action.setEnabled(state is AppState.READY)
             self._microphone_selection_enabled = state is AppState.READY
         if model_changed:
+            self.model_menu.setTitle(
+                f"模型：{MODEL_SPECS[model_id].display_name}"
+            )
             self.cpu_model_action.setChecked(model_id is ModelId.CPU)
-            self.fast_model_action.setChecked(model_id is ModelId.FAST)
-            self.accurate_model_action.setChecked(model_id is ModelId.ACCURATE)
+            self.gpu_model_action.setChecked(model_id is ModelId.GPU)
         self._render_microphones()
 
         if state_changed or model_changed:
@@ -616,7 +657,10 @@ class DesktopView:
         self.overlay.show_for_cursor(target_window)
         self._preview_timer.setInterval(preview_interval_ms)
         self._preview_timer.start()
-        self._max_timer.start(max_seconds * 1000)
+        if max_seconds > 0:
+            self._max_timer.start(max_seconds * 1000)
+        else:
+            self._max_timer.stop()
 
     def stop_recording_timers(self) -> None:
         self._preview_timer.stop()
@@ -627,6 +671,13 @@ class DesktopView:
             return
         self._latest_preview = text
         self.overlay.set_recording(preview=text)
+
+    def show_two_pass_preview(
+        self, finalized: str, pending: str, active: str
+    ) -> None:
+        combined = f"{finalized}{pending}{active}"
+        self._latest_preview = combined
+        self.overlay.set_two_pass_preview(finalized, pending, active)
 
     def _show_tray_message(
         self,
@@ -777,6 +828,6 @@ class DesktopView:
             None,
             "关于 VIM2",
             "VIM2 本地语音输入\n"
-            "Qwen3-ASR CPU / GPU 离线识别\n"
+            "本地离线语音识别（CPU / GPU）\n"
             "音频和识别文本始终保留在本机。",
         )

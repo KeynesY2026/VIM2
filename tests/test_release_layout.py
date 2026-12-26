@@ -134,9 +134,11 @@ def test_cpu_and_gpu_dependency_locks_are_separate() -> None:
     assert "bitsandbytes==" not in cpu_lock
     assert "qwen-asr==" not in cpu_lock
     assert "torch==2.11.0+cu128" in gpu_lock
-    assert "bitsandbytes==0.48.2" in gpu_lock
-    assert "qwen-asr==0.0.6" in gpu_lock
-    assert "webrtcvad-wheels==2.0.14.post1" in gpu_lock
+    assert "torchaudio==2.11.0+cu128" in gpu_lock
+    assert "transformers==5.27.1" in gpu_lock
+    assert "bitsandbytes==" not in gpu_lock
+    assert "qwen-asr==" not in gpu_lock
+    assert "webrtcvad-wheels==" not in gpu_lock
 
 
 def test_release_manifest_and_dependency_lock_agree() -> None:
@@ -147,12 +149,10 @@ def test_release_manifest_and_dependency_lock_agree() -> None:
         encoding="utf-8"
     )
 
-    assert manifest["runtime"]["qwen-asr"] == "0.0.6"
-    assert "qwen-asr==0.0.6" in lock
-    assert manifest["runtime"]["transformers"] == "4.57.6"
-    assert "transformers==4.57.6" in lock
-    assert manifest["runtime"]["bitsandbytes"] == "0.48.2"
-    assert "bitsandbytes==0.48.2" in lock
+    assert manifest["runtime"]["transformers"] == "5.27.1"
+    assert "transformers==5.27.1" in lock
+    assert manifest["runtime"]["torchaudio"] == "2.11.0+cu128"
+    assert "torchaudio==2.11.0+cu128" in lock
     assert manifest["runtime"]["sherpa-onnx"] == "1.13.8"
     assert "sherpa-onnx==1.13.8" in lock
     assert manifest["models"]["qwen3-asr-0.6b-int8-cpu"] == {
@@ -163,7 +163,8 @@ def test_release_manifest_and_dependency_lock_agree() -> None:
         "precision": "ONNX INT8 (sherpa-onnx CPU provider)",
         "revision": "2026-03-25",
     }
-    assert "qwen3-asr-0.6b-int8" not in manifest["models"]
+    assert "fun-asr-nano-2512-gpu" in manifest["models"]
+    assert "qwen3-asr-0.6b-fp16" not in manifest["models"]
 
 
 def test_model_checksum_manifest_is_utf8_json() -> None:

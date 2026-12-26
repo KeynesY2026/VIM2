@@ -17,12 +17,11 @@ def isolate_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _create_minimal_model(root: Path) -> None:
-    model_dir = root / ".models" / MODEL_SPECS[ModelId.FAST].directory_name
+    model_dir = root / ".models" / MODEL_SPECS[ModelId.GPU].directory_name
     model_dir.mkdir(parents=True)
     for name in (
         "config.json",
         "tokenizer_config.json",
-        "preprocessor_config.json",
         "model.safetensors",
     ):
         (model_dir / name).write_text("{}", encoding="utf-8")
@@ -114,4 +113,4 @@ def test_desktop_startup_defers_cuda_probe_until_after_tray_creation(
     )
 
     assert run(["--root", str(tmp_path), "--skip-runtime-check"]) == 0
-    assert checks == [(ModelId.FAST, False, False)]
+    assert checks == [(ModelId.GPU, False, False)]

@@ -31,7 +31,7 @@ def test_each_model_runs_in_an_independent_worker_process(
     results = run_model_processes(
         root=tmp_path,
         audio_paths=[tmp_path / "a.wav"],
-        models=[ModelId.FAST, ModelId.ACCURATE],
+        models=[ModelId.CPU, ModelId.GPU],
         runs=3,
         launcher=launcher,
     )
@@ -39,8 +39,8 @@ def test_each_model_runs_in_an_independent_worker_process(
     assert len(commands) == 2
     assert all("--runs" in command for command in commands)
     assert [result["model"] for result in results] == [
-        ModelId.FAST.value,
-        ModelId.ACCURATE.value,
+        ModelId.CPU.value,
+        ModelId.GPU.value,
     ]
 
 
@@ -51,7 +51,7 @@ def test_worker_output_without_result_marker_is_rejected(
         run_model_processes(
             root=tmp_path,
             audio_paths=[tmp_path / "a.wav"],
-            models=[ModelId.FAST],
+            models=[ModelId.GPU],
             runs=3,
             launcher=lambda command: "unexpected output",
         )

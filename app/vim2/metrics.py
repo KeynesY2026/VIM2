@@ -165,33 +165,33 @@ def evaluate_acceptance(
                 "exceed 5%."
             )
 
-    fast = results.get(ModelId.FAST)
-    accurate = results.get(ModelId.ACCURATE)
-    if fast and accurate:
+    cpu = results.get(ModelId.CPU)
+    gpu = results.get(ModelId.GPU)
+    if cpu and gpu:
         if (
-            fast.cer is not None
-            and accurate.cer is not None
-            and accurate.cer > fast.cer
+            cpu.cer is not None
+            and gpu.cer is not None
+            and gpu.cer > cpu.cer
         ):
             failures.append(
-                "Qwen3-ASR 1.7B INT8 CER must not exceed the 0.6B FP16 CER."
+                "GPU two-pass CER must not exceed the CPU CER."
             )
         if (
-            fast.wer is not None
-            and accurate.wer is not None
-            and accurate.wer > fast.wer
+            cpu.wer is not None
+            and gpu.wer is not None
+            and gpu.wer > cpu.wer
         ):
             failures.append(
-                "Qwen3-ASR 1.7B INT8 WER must not exceed the 0.6B FP16 WER."
+                "GPU two-pass WER must not exceed the CPU WER."
             )
         if (
-            fast.proper_noun_accuracy is not None
-            and accurate.proper_noun_accuracy is not None
-            and accurate.proper_noun_accuracy
-            < fast.proper_noun_accuracy
+            cpu.proper_noun_accuracy is not None
+            and gpu.proper_noun_accuracy is not None
+            and gpu.proper_noun_accuracy
+            < cpu.proper_noun_accuracy
         ):
             failures.append(
-                "Qwen3-ASR 1.7B INT8 proper-noun accuracy must not be "
-                "lower than the 0.6B FP16 result."
+                "GPU two-pass proper-noun accuracy must not be "
+                "lower than the CPU result."
             )
     return failures

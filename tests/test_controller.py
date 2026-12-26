@@ -333,10 +333,10 @@ def test_cross_backend_model_switch_restarts_without_loading_both_runtimes(
     )
     controller.start()
 
-    controller.switch_model(ModelId.FAST)
+    controller.switch_model(ModelId.GPU)
 
     assert recognizer.switched == []
-    assert repository.saved_models == [ModelId.FAST]
+    assert repository.saved_models == [ModelId.GPU]
     assert repository.saved == []
     assert restart_calls == [True]
 
@@ -348,7 +348,7 @@ def test_startup_loads_selected_model_before_enabling_recording(
 
     controller.start()
 
-    assert recognizer.loaded == [ModelId.FAST]
+    assert recognizer.loaded == [ModelId.GPU]
     assert controller.state is AppState.READY
     assert view.states[:2] == [AppState.MODEL_LOADING, AppState.READY]
 
@@ -488,33 +488,48 @@ def test_recognition_failure_offers_retry_and_preserves_model(
     assert controller.state is AppState.READY
 
 
-def test_model_switch_persists_only_after_success(tmp_path: Path) -> None:
+def test_model_switch_persists_and_restarts_across_backends(tmp_path: Path) -> None:
     controller, recognizer, _, _, view, repository = _controller(tmp_path, [])
     controller.start()
 
-    controller.switch_model(ModelId.ACCURATE)
+    controller.switch_model(ModelId.CPU)
 
-    assert recognizer.switched == [ModelId.ACCURATE]
-    switching_index = view.states.index(AppState.MODEL_SWITCHING)
-    assert view.rendered_models[switching_index] is ModelId.ACCURATE
-    assert repository.saved_models == [ModelId.ACCURATE]
-    assert repository.saved == []
+    assert recognizer.switched == []
+    assert repository.saved_models == [ModelId.CPU]
+    assert controller.selected_model is ModelId.CPU
     assert controller.state is AppState.READY
 
 
-def test_failed_model_switch_without_resident_model_enters_error(
+def test_failed_cross_backend_preflight_keeps_current_model(
     tmp_path: Path,
 ) -> None:
-    controller, recognizer, _, _, view, _ = _controller(tmp_path, [])
+    machine = StateMachine()
+    recognizer = FakeLifecycleRecognizer([])
+    recorder = FakeRecorder(tmp_path)
+    paster = FakePaster()
+    session = VoiceSession(machine, recorder, recognizer, paster)
+    view = FakeView()
+    repository = FakeSettingsRepository()
+    controller = AppController(
+        machine=machine,
+        settings=Settings(selected_model=ModelId.GPU),
+        settings_repository=repository,
+        recognizer=recognizer,
+        session=session,
+        view=view,
+        task_runner=ImmediateRunner(),
+        foreground_window=lambda: 321,
+        preflight_check=lambda _model: type(
+            "R", (), {"ok": False, "errors": ("missing cpu model",)}
+        )(),
+    )
     controller.start()
-    recognizer.switch_error = RuntimeError("switch and restore failed")
 
-    controller.switch_model(ModelId.ACCURATE)
+    controller.switch_model(ModelId.CPU)
 
-    assert controller.state is AppState.ERROR
-    assert view.errors == [
-        "模型切换失败：switch and restore failed"
-    ]
+    assert controller.selected_model is ModelId.GPU
+    assert repository.saved_models == []
+    assert view.errors and "missing cpu model" in view.errors[-1]
 
 
 def test_stop_requested_before_preview_worker_starts_is_serialized(
@@ -768,7 +783,7 @@ def test_idle_draft_preview_ticks_skip_full_snapshot_worker_and_ui_churn(
     runner = DeferredRunner()
     controller = AppController(
         machine=machine,
-        settings=Settings(selected_model=ModelId.FAST),
+        settings=Settings(selected_model=ModelId.GPU),
         settings_repository=FakeSettingsRepository(),
         recognizer=recognizer,
         session=VoiceSession(machine, recorder, recognizer, FakePaster()),
@@ -939,9 +954,9 @@ def test_cross_backend_model_switch_aborts_on_preflight_failure(
     )
     controller.start()
 
-    controller.switch_model(ModelId.FAST)
+    controller.switch_model(ModelId.GPU)
 
-    assert checked_models == [ModelId.FAST]
+    assert checked_models == [ModelId.GPU]
     assert controller.selected_model is ModelId.CPU
     assert controller.state is AppState.READY
     assert repository.saved_models == []
@@ -979,7 +994,7 @@ def test_cross_backend_model_switch_defaults_to_preflight_checker_with_paths(
     )
     controller.start()
 
-    controller.switch_model(ModelId.FAST)
+    controller.switch_model(ModelId.GPU)
 
     assert controller.selected_model is ModelId.CPU
     assert controller.state is AppState.READY

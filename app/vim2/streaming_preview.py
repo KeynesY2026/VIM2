@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class PreviewStep:
+    text: str
+    is_endpoint: bool
+    is_speech: bool
+
+
+class StreamingPreviewEngine:
+    """Decoupled CPU Pass-1 engine: sherpa-onnx OnlineRecognizer + Silero VAD."""
+
+    def __init__(
+        self,
+        *,
+        preview_model_dir: Path | None,
+        vad_model_path: Path | None,
+        sample_rate: int = 16_000,
+        num_threads: int = 2,
+        sherpa_module: Any | None = None,
+    ) -> None:
+        self._preview_model_dir = preview_model_dir
+        self._vad_model_path = vad_model_path
+        self._sample_rate = sample_rate
+        self._num_threads = max(1, num_threads)
+        self._sherpa = sherpa_module
+        self._recognizer: Any | None = None
+        self._stream: Any | None = None
+        self._vad: Any | None = None
+        self._vad_window_size = 512
+        self._vad_pending = np.empty(0, dtype=np.float32)
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._recognizer is not None or self._vad is not None
+
+    def load(self) -> None:
+        if self._sherpa is None:
+            import sherpa_onnx
+
+            self._sherpa = sherpa_onnx
+        sherpa = self._sherpa
+
+        if self._preview_model_dir is not None and self._preview_model_dir.is_dir():
+            encoder = self._find_file(self._preview_model_dir, ("encoder.int8.onnx", "encoder.onnx"))
+            decoder = self._find_file(self._preview_model_dir, ("decoder.int8.onnx", "decoder.onnx"))
+            joiner = self._find_file(self._preview_model_dir, ("joiner.int8.onnx", "joiner.onnx"))
+            tokens = self._preview_model_dir / "tokens.txt"
+            if encoder and decoder and joiner and tokens.is_file():
+                self._recognizer = sherpa.OnlineRecognizer.from_transducer(
+                    tokens=str(tokens),
+                    encoder=str(encoder),
+                    decoder=str(decoder),
+                    joiner=str(joiner),
+                    num_threads=self._num_threads,
+                    sample_rate=self._sample_rate,
+                    feature_dim=80,
+                    enable_endpoint_detection=True,
+                    rule1_min_trailing_silence=1.2,
+                    rule2_min_trailing_silence=0.6,
+                    rule3_min_utterance_length=15.0,
+                    provider="cpu",
+                )
+                self._stream = self._recognizer.create_stream()
+                logger.info("Pass-1 streaming preview loaded: %s", self._preview_model_dir)
+            else:
+                logger.warning(
+                    "Pass-1 streaming model incomplete at %s; preview text disabled",
+                    self._preview_model_dir,
+                )
+
+        if self._vad_model_path is not None and self._vad_model_path.is_file():
+            vad_config = sherpa.VadModelConfig()
+            vad_config.silero_vad.model = str(self._vad_model_path)
+            vad_config.silero_vad.threshold = 0.35
+            # Keep Silero internal silence hysteresis minimal so UtteranceSegmenter
+            # is the single source of truth for pause duration (no double-counting).
+            vad_config.silero_vad.min_silence_duration = 0.10
+            vad_config.silero_vad.min_speech_duration = 0.08
+            vad_config.silero_vad.window_size = self._vad_window_size
+            vad_config.silero_vad.max_speech_duration = 18.0
+            vad_config.sample_rate = self._sample_rate
+            vad_config.num_threads = 1
+            vad_config.provider = "cpu"
+            self._vad = sherpa.VoiceActivityDetector(
+                vad_config, buffer_size_in_seconds=60
+            )
+            logger.info("Pass-1 Silero VAD loaded: %s", self._vad_model_path)
+
+    def reset_utterance(self) -> None:
+        if self._recognizer is not None and self._stream is not None:
+            self._recognizer.reset(self._stream)
+
+    def reset_session(self) -> None:
+        if self._recognizer is not None:
+            self._stream = self._recognizer.create_stream()
+        if self._vad is not None:
+            self._vad.reset()
+        self._vad_pending = np.empty(0, dtype=np.float32)
+
+    def accept_chunk(self, samples: np.ndarray) -> PreviewStep:
+        pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if pcm.size == 0:
+            return PreviewStep(text="", is_endpoint=False, is_speech=False)
+
+        is_speech = self._detect_speech(pcm)
+        text = ""
+        is_endpoint = False
+        if self._recognizer is not None and self._stream is not None:
+            self._stream.accept_waveform(self._sample_rate, pcm)
+            while self._recognizer.is_ready(self._stream):
+                self._recognizer.decode_stream(self._stream)
+            text = str(self._recognizer.get_result(self._stream)).strip()
+            is_endpoint = bool(self._recognizer.is_endpoint(self._stream))
+        return PreviewStep(text=text, is_endpoint=is_endpoint, is_speech=is_speech)
+
+    def flush(self) -> str:
+        if self._vad is not None:
+            self._vad.flush()
+            while not self._vad.empty():
+                self._vad.pop()
+        self._vad_pending = np.empty(0, dtype=np.float32)
+        if self._recognizer is None or self._stream is None:
+            return ""
+        self._stream.input_finished()
+        while self._recognizer.is_ready(self._stream):
+            self._recognizer.decode_stream(self._stream)
+        return str(self._recognizer.get_result(self._stream)).strip()
+
+    def unload(self) -> None:
+        self._stream = None
+        self._recognizer = None
+        self._vad = None
+        self._vad_pending = np.empty(0, dtype=np.float32)
+
+    def _detect_speech(self, pcm: np.ndarray) -> bool:
+        if self._vad is None:
+            rms = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)))
+            return rms >= 0.002
+        if self._vad_pending.size:
+            data = np.concatenate((self._vad_pending, pcm))
+        else:
+            data = pcm
+        detected = False
+        offset = 0
+        win = self._vad_window_size
+        while offset + win <= data.size:
+            self._vad.accept_waveform(data[offset : offset + win])
+            # Drain completed VAD segments without marking the closing silence as speech.
+            while not self._vad.empty():
+                self._vad.pop()
+            if self._vad.is_speech_detected():
+                detected = True
+            offset += win
+        self._vad_pending = data[offset:].copy()
+        if offset == 0:
+            return bool(self._vad.is_speech_detected())
+        return detected
+
+    @staticmethod
+    def _find_file(directory: Path, names: tuple[str, ...]) -> Path | None:
+        for name in names:
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
+        return None

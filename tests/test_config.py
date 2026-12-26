@@ -27,7 +27,7 @@ def test_missing_configuration_uses_documented_defaults(tmp_path: Path) -> None:
     settings = repository.load()
 
     assert settings == Settings(
-        selected_model=ModelId.FAST,
+        selected_model=ModelId.GPU,
         hotkey=DEFAULT_HOTKEY,
         max_recording_seconds=300,
         preview_interval_ms=DEFAULT_PREVIEW_INTERVAL_MS,
@@ -40,7 +40,7 @@ def test_missing_configuration_uses_documented_defaults(tmp_path: Path) -> None:
 def test_settings_round_trip_in_portable_config_directory(tmp_path: Path) -> None:
     repository = SettingsRepository(tmp_path / "config")
     settings = Settings(
-        selected_model=ModelId.ACCURATE,
+        selected_model=ModelId.CPU,
         hotkey="LeftCtrl+RightAlt",
         max_recording_seconds=45,
         preview_interval_ms=500,
@@ -62,7 +62,7 @@ def test_settings_round_trip_in_portable_config_directory(tmp_path: Path) -> Non
         "max_recording_seconds": 45,
         "preview_interval_ms": 500,
         "preview_window_seconds": 9,
-        "selected_model": "qwen3-asr-1.7b-int8",
+        "selected_model": "qwen3-asr-0.6b-int8-cpu",
         "tail_overlap_seconds": 7,
         "normalize_numbers": False,
     }
@@ -77,11 +77,11 @@ def test_save_selected_model_does_not_add_default_settings(tmp_path: Path) -> No
         encoding="utf-8",
     )
 
-    SettingsRepository(config_dir).save_selected_model(ModelId.ACCURATE)
+    SettingsRepository(config_dir).save_selected_model(ModelId.CPU)
 
     assert json.loads(settings_path.read_text(encoding="utf-8")) == {
         "normalize_numbers": False,
-        "selected_model": ModelId.ACCURATE.value,
+        "selected_model": ModelId.CPU.value,
     }
 
 
@@ -109,14 +109,14 @@ def test_save_selected_model_leaves_portable_settings_unchanged_when_local_exist
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home_dir))
 
     repository = SettingsRepository(config_dir)
-    repository.save_selected_model(ModelId.ACCURATE)
+    repository.save_selected_model(ModelId.CPU)
 
     assert settings_path.read_text(encoding="utf-8") == original_content
     assert json.loads(local_settings_path.read_text(encoding="utf-8")) == {
         "normalize_numbers": False,
-        "selected_model": ModelId.ACCURATE.value,
+        "selected_model": ModelId.CPU.value,
     }
-    assert repository.load().selected_model is ModelId.ACCURATE
+    assert repository.load().selected_model is ModelId.CPU
 
 
 def test_local_settings_in_home_directory_override_portable_settings(
@@ -129,7 +129,7 @@ def test_local_settings_in_home_directory_override_portable_settings(
             {
                 "max_recording_seconds": 45,
                 "normalize_numbers": True,
-                "selected_model": ModelId.FAST.value,
+                "selected_model": ModelId.GPU.value,
             }
         ),
         encoding="utf-8",
@@ -141,7 +141,7 @@ def test_local_settings_in_home_directory_override_portable_settings(
         json.dumps(
             {
                 "normalize_numbers": False,
-                "selected_model": ModelId.ACCURATE.value,
+                "selected_model": ModelId.CPU.value,
             }
         ),
         encoding="utf-8",
@@ -152,7 +152,7 @@ def test_local_settings_in_home_directory_override_portable_settings(
 
     assert settings.max_recording_seconds == 45
     assert settings.normalize_numbers is False
-    assert settings.selected_model is ModelId.ACCURATE
+    assert settings.selected_model is ModelId.CPU
 
 
 def test_invalid_number_normalization_setting_is_reported(

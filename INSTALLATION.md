@@ -10,11 +10,10 @@
 
 | 模型 | 需要 NVIDIA 显卡 | 放置目录 | 建议 |
 |---|---|---|---|
-| 0.6B INT8 CPU | 否 | `.models\sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25` | 默认，无 NVIDIA 显卡 |
-| 0.6B FP16 | 是 | `.models\Qwen3-ASR-0.6B` | 速度和准确率均衡 |
-| 1.7B INT8 | 是 | `.models\Qwen3-ASR-1.7B-INT8` | 可选高精度，速度较慢 |
+| Qwen3-ASR 0.6B INT8 (CPU) | 否 | `.models\sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25` | 无 NVIDIA 显卡 |
+| Fun-ASR-Nano 2512 (GPU) | 是（4GB+） | `.models\Fun-ASR-Nano-2512-hf` | 推荐，响应更快、中英混说质量高 |
 
-默认使用 0.6B INT8 CPU 模型，无需 NVIDIA 显卡；如果有 NVIDIA 显卡（2GB+），也可选用 0.6B FP16 模型以获得更快的速度。VIM2 启动时不会自动下载模型，目录名称和层级必须与上表一致。
+两种模式共用可选的实时流式预览模型（`.models\streaming-preview-zh-en`）与 Silero VAD（`.models\silero_vad.onnx`）。VIM2 启动时不会自动下载模型，目录名称和层级必须与上表一致。
 
 ## 2. 安装 Python 3.13 x64
 
@@ -75,7 +74,7 @@ python -m pip install --upgrade pip
 
 ### CPU 模式
 
-不使用 NVIDIA GPU 时安装 CPU 依赖；此配置不安装 PyTorch CUDA、`bitsandbytes` 或 Qwen GPU 模型依赖：
+不使用 NVIDIA GPU 时安装 CPU 依赖；此配置不安装 PyTorch CUDA 或 Transformers GPU 依赖：
 
 ```powershell
 python -m pip install -r .\requirements-cpu.lock
@@ -88,16 +87,10 @@ python -c "import PySide6, numpy, sherpa_onnx, sounddevice, soundfile; print('CP
 
 ```powershell
 python -m pip install -r .\requirements-gpu-cu128.lock --extra-index-url https://download.pytorch.org/whl/cu128
-python -c "import torch, bitsandbytes, qwen_asr, transformers, webrtcvad; print('PyTorch:', torch.__version__); print('CUDA 可用:', torch.cuda.is_available())"
+python -c "import torch, torchaudio, transformers, sherpa_onnx; print('PyTorch:', torch.__version__); print('CUDA 可用:', torch.cuda.is_available())"
 ```
 
-GPU 模式必须显示 `CUDA 可用: True`。如果显示 `False`，请确认使用 NVIDIA 驱动并重启电脑。GPU 0.6B 的停顿感知预览需要的 `webrtcvad-wheels` 已包含在 GPU 依赖文件中；旧环境单独升级时可运行：
-
-```powershell
-python -m pip install webrtcvad-wheels==2.0.14.post1
-```
-
-CPU 依赖不含 `webrtcvad-wheels`；CPU 模式和 GPU 1.7B 不使用此预览检测。
+GPU 模式必须显示 `CUDA 可用: True`。如果显示 `False`，请确认使用 NVIDIA 驱动并重启电脑。
 
 ## 6. 下载并放置模型
 
@@ -125,44 +118,26 @@ New-Item -ItemType Directory -Force .\.models\sherpa-onnx-qwen3-asr-0.6B-int8-20
 5. 将三个文件放入上述模型目录的 `tokenizer\` 文件夹。
 6. 默认配置已经选择该模型（`"selected_model": "qwen3-asr-0.6b-int8-cpu"`），无需修改 `config\settings.json`。
 
-### B. 0.6B FP16 GPU 模型
+### B. Fun-ASR-Nano 2512 GPU 模型与共享流式组件
 
-来源：[Qwen/Qwen3-ASR-0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B)。
-
-```powershell
-python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='Qwen/Qwen3-ASR-0.6B', revision='5eb144179a02acc5e5ba31e748d22b0cf3e303b0', local_dir=r'.models\Qwen3-ASR-0.6B')"
-```
-
-下载后应直接存在：
-
-```text
-VIM2\.models\Qwen3-ASR-0.6B\config.json
-VIM2\.models\Qwen3-ASR-0.6B\preprocessor_config.json
-VIM2\.models\Qwen3-ASR-0.6B\tokenizer_config.json
-VIM2\.models\Qwen3-ASR-0.6B\model.safetensors
-```
-
-不要形成 `Qwen3-ASR-0.6B\Qwen3-ASR-0.6B\config.json` 这样的双层目录。要首次启动就使用它，将 `config\settings.json` 中的模型改为：
-
-```json
-"selected_model": "qwen3-asr-0.6b-fp16"
-```
-
-也可以启动后从托盘的“识别模型”菜单切换。
-
-### C. 可选 1.7B INT8 GPU 模型
-
-来源：[Qwen/Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B)。下载的是官方权重，VIM2 加载时通过 BitsAndBytes 使用 INT8。
+需要放置三组本地模型（总计约 1.73 GiB）：
+1. **GPU 精修主模型**：[FunAudioLLM/Fun-ASR-Nano-2512-hf](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512-hf) → `.models\Fun-ASR-Nano-2512-hf\`
+2. **CPU 流式预览模型**：[X-ASR-zh-en 480ms INT8](https://huggingface.co/lorneluo/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05) → `.models\streaming-preview-zh-en\`
+3. **Silero VAD**：`silero_vad.onnx`（~0.6 MiB）→ `.models\silero_vad.onnx`
 
 ```powershell
-python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='Qwen/Qwen3-ASR-1.7B', revision='7278e1e70fe206f11671096ffdd38061171dd6e5', local_dir=r'.models\Qwen3-ASR-1.7B-INT8')"
+python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='FunAudioLLM/Fun-ASR-Nano-2512-hf', local_dir=r'.models\Fun-ASR-Nano-2512-hf')"
+python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='lorneluo/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05', local_dir=r'.models\streaming-preview-zh-en')"
+python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx', r'.models\silero_vad.onnx')"
 ```
 
-确认模型文件直接位于 `.models\Qwen3-ASR-1.7B-INT8\`。要首次启动就使用它，将 `config\settings.json` 中的模型改为：
+要首次启动就使用它，将 `config\settings.json`（或 `~/.vim2/settings.local.json`）中的模型改为：
 
 ```json
-"selected_model": "qwen3-asr-1.7b-int8"
+"selected_model": "fun-asr-nano-2512-gpu"
 ```
+
+旧配置中的 `qwen3-asr-0.6b-fp16` / `qwen3-asr-1.7b-int8` 启动时也会自动迁移至此模式。
 
 也可以启动后从托盘的“识别模型”菜单切换。
 
