@@ -553,6 +553,10 @@ def test_join_segment_texts_cleans_boundary_periods_without_dropping_words():
         _join_segment_texts(["第一句完了。", "第二句开始。"])
         == "第一句完了。第二句开始。"
     )
+    assert (
+        _join_segment_texts(["睡眠的话，一般都是", "是过去都是十二点以后睡。"])
+        == "睡眠的话，一般都是过去都是十二点以后睡。"
+    )
 
 
 def test_finalized_segments_preserve_legitimate_repeated_words():

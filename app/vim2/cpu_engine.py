@@ -78,6 +78,9 @@ class SherpaCpuQwenEngine:
             pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
             if pcm.size == 0:
                 return ""
+            lead_pad = np.zeros(int(sample_rate * 0.10), dtype=np.float32)
+            tail_pad = np.zeros(int(sample_rate * 0.35), dtype=np.float32)
+            pcm = np.concatenate((lead_pad, pcm, tail_pad))
             stream = self._recognizer.create_stream()
             stream.accept_waveform(sample_rate, pcm)
             if cancel_event is not None and cancel_event.is_set():

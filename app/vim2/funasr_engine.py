@@ -122,6 +122,10 @@ class FunAsrGpuEngine:
             pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
             if pcm.size == 0:
                 return ""
+            # Pad brief leading/trailing silence so the decoder does not clip the final syllable.
+            lead_pad = np.zeros(int(sample_rate * 0.10), dtype=np.float32)
+            tail_pad = np.zeros(int(sample_rate * 0.35), dtype=np.float32)
+            pcm = np.concatenate((lead_pad, pcm, tail_pad))
 
             torch = self._torch
             if hotword_context:

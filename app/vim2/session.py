@@ -786,7 +786,8 @@ class VoiceSession:
                 self._recorder.discard(audio)
 
             # Cross-check Pass 2 completeness against Pass 1 preview; if Pass 2 dropped
-            # more than half of a non-trivial preview, retry once with expanded context.
+            # more than half of a non-trivial preview, retry once with expanded context
+            # (or silence-padded audio for single-segment collapses).
             preview_core = self._core_char_count(item.preview_text)
             refined_core = self._core_char_count(text)
             if preview_core >= 4 and refined_core < preview_core * 0.5:
@@ -797,11 +798,25 @@ class VoiceSession:
                         cancel_event=cancel_event,
                         sample_rate=audio.sample_rate,
                     )
+                    if (
+                        recovered is None
+                        or self._core_char_count(recovered) <= max(refined_core, 2)
+                    ):
+                        padded_recovered = self._retry_segment_with_silence_padding(
+                            item,
+                            transcribe_segment=transcribe_segment,
+                            cancel_event=cancel_event,
+                            sample_rate=audio.sample_rate,
+                        )
+                        if padded_recovered is not None and self._core_char_count(
+                            padded_recovered
+                        ) > self._core_char_count(recovered or ""):
+                            recovered = padded_recovered
                 except TranscriptionCancelled:
                     return
                 if recovered is not None and self._core_char_count(recovered) > refined_core:
                     logging.getLogger(__name__).info(
-                        "Two-pass segment recovered via expanded context: id=%d "
+                        "Two-pass segment recovered via retry: id=%d "
                         "preview_chars=%d before=%d after=%d",
                         item.key.segment_id,
                         preview_core,
@@ -809,6 +824,18 @@ class VoiceSession:
                         self._core_char_count(recovered),
                     )
                     text = recovered
+                    refined_core = self._core_char_count(text)
+                stripped_pass2 = text.strip()
+                if preview_core >= 4 and (
+                    not stripped_pass2
+                    or (len(stripped_pass2) == 1 and stripped_pass2.isascii())
+                ):
+                    logging.getLogger(__name__).warning(
+                        "Two-pass segment collapsed (pass2=%r); falling back to Pass-1 preview (%r)",
+                        text,
+                        item.preview_text,
+                    )
+                    text = item.preview_text.strip()
 
             logging.getLogger(__name__).info(
                 "Two-pass segment refined: id=%d dur=%.2fs refine=%.2fs chars=%d "
@@ -879,6 +906,42 @@ class VoiceSession:
             return None
         finally:
             self._recorder.discard(expanded)
+
+    def _retry_segment_with_silence_padding(
+        self,
+        item: SegmentRecord,
+        *,
+        transcribe_segment,
+        cancel_event: threading.Event,
+        sample_rate: int,
+    ) -> str | None:
+        import numpy as np
+
+        try:
+            raw_audio = self._recorder.read_range(item.start_frame, item.end_frame)
+        except (RuntimeError, ValueError):
+            return None
+        try:
+            pad = np.zeros(int(sample_rate * 0.3), dtype=np.float32)
+            padded_samples = np.concatenate((pad, raw_audio.samples, pad))
+            padded = AudioArtifact(
+                samples=padded_samples,
+                sample_rate=raw_audio.sample_rate,
+                warnings=raw_audio.warnings,
+                start_frame=raw_audio.start_frame,
+            )
+        finally:
+            self._recorder.discard(raw_audio)
+        try:
+            return transcribe_segment(
+                padded,
+                self._model_id or ModelId.GPU,
+                cancel_event=cancel_event,
+            )
+        except TranscriptionCancelled:
+            raise
+        except RECOGNITION_ERRORS:
+            return None
 
     def _release_safe_pcm(self) -> None:
         release_before = getattr(self._recorder, "release_before", None)

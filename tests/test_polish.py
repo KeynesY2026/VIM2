@@ -327,6 +327,35 @@ def test_local_polisher_skips_short_text_and_fails_open_on_error_or_hallucinatio
         == "当前这个模型有没有可以进一步提高中英文输入的问题？"
     )
 
+    subject_drop_polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=lambda _u, _p, _t: {
+            "choices": [{"message": {"content": "已经找不到了。"}}]
+        },
+    )
+    assert subject_drop_polisher.process("我已经找不到了。") == "我已经找不到了。"
+
+
+def test_local_polisher_chunks_long_text_to_avoid_context_overflow() -> None:
+    server = _FakePolishServer()
+    server.configure(PolishDevice.CPU, PolishModelId.QWEN3_1_7B)
+    seen_chunks: list[str] = []
+
+    def echo_post(_url, payload, _timeout):
+        user_msg = payload["messages"][1]["content"]
+        chunk = user_msg.split("原文：", 1)[1].rsplit("\n润色：", 1)[0]
+        seen_chunks.append(chunk)
+        return {"choices": [{"message": {"content": chunk}}]}
+
+    polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=echo_post,
+    )
+    long_text = "这是一个很长的测试句子用于验证自动分段润色功能。" * 18
+    result = polisher.process(long_text)
+    assert len(seen_chunks) >= 2
+    assert result == long_text
+
 
 def test_extract_reference_candidates_preserves_full_english_words() -> None:
     pairs = _extract_reference_candidates(
@@ -340,6 +369,12 @@ def test_extract_reference_candidates_preserves_full_english_words() -> None:
         "当前这个模型有没有可以进一步提高中英文",
     )
     assert ("中频文", "中英文") in mixed
+
+    prefix_missing = _extract_reference_candidates(
+        "放在单独的down里面",
+        "放在单独的 markdown",
+    )
+    assert any("down" in a and "markdown" in b for a, b in prefix_missing)
 
 
 def test_load_polish_prompt_reads_custom_file_and_ignores_comments(

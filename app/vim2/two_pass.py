@@ -13,7 +13,6 @@ logger = logging.getLogger(__name__)
 
 _PUNCTUATION_BREAKS = frozenset("。！？.!?")
 _JOIN_STRIP_PERIOD_SUFFIXES = (
-    "的",
     "都",
     "把",
     "在",
@@ -30,6 +29,7 @@ _JOIN_STRIP_PERIOD_SUFFIXES = (
     "全部",
 )
 _JOIN_COMMA_PERIOD_SUFFIXES = (
+    "的",
     "然后",
     "但是",
     "所以",
@@ -50,8 +50,26 @@ _JOIN_COMMA_PERIOD_SUFFIXES = (
 )
 
 
+def _dedup_boundary_overlap(stem: str, seg: str) -> str | None:
+    """Deduplicate 1-3 char CJK stutter overlaps across segment boundaries."""
+    for overlap_len in (3, 2, 1):
+        if (
+            len(stem) >= overlap_len
+            and len(seg) > overlap_len
+            and stem.endswith(seg[:overlap_len])
+            and all(ch.isalnum() and not ch.isascii() for ch in seg[:overlap_len])
+        ):
+            if overlap_len == 1 and (
+                (len(seg) >= 2 and seg[0] == seg[1])
+                or (len(stem) >= 2 and stem[-1] == stem[-2])
+            ):
+                continue
+            return stem + seg[overlap_len:]
+    return None
+
+
 def _join_segment_texts(segments: list[str]) -> str:
-    """Merge Pass-2 outputs while cleaning incomplete phrase boundary periods."""
+    """Merge Pass-2 outputs while cleaning incomplete phrase boundary periods and no-period stutters."""
     merged = ""
     for raw_seg in segments:
         seg = raw_seg.strip()
@@ -68,6 +86,11 @@ def _join_segment_texts(segments: list[str]) -> str:
                 continue
             if any(stem.endswith(suffix) for suffix in _JOIN_COMMA_PERIOD_SUFFIXES):
                 merged = f"{stem}，{seg}"
+                continue
+        else:
+            deduped = _dedup_boundary_overlap(merged, seg)
+            if deduped is not None:
+                merged = deduped
                 continue
 
         merged += seg

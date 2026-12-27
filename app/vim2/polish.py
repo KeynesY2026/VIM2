@@ -70,11 +70,13 @@ MAX_POLISH_TIMEOUT_MS = 30_000
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 _DIGIT_SEQUENCE_RE = re.compile(r"\d+(?:\.\d+)?")
-_POLISH_CONTEXT_SIZE = 1024
+_POLISH_CONTEXT_SIZE = 2048
+_POLISH_CHUNK_MAX_CHARS = 240
 _SERVER_STARTUP_TIMEOUT_SECONDS = 30.0
 _MIN_POLISH_LENGTH = 4
 _FILLER_CHARS = frozenset("呃嗯啊哦呢吧嘛")
 _NEGATION_MARKERS = ("不要", "不能", "不是", "没有", "不可", "别")
+_LEADING_SUBJECTS = ("我", "你", "他", "她", "它", "这", "那")
 _DEFAULT_POLISH_SYSTEM_PROMPT = "\n".join(
     [
         "你是中英文混合语音识别（ASR）语义纠错与润色编辑。输入文本来自用户的中英文混合口述语音识别结果，可能包含英文单词、专业术语、缩写、代码标识符、快捷键名称（如 Left Alt、GPU、API、commit、Prompt 等），也可能包含同音或读音相近的错词、错误断句和口癖。只做文字纠错和排版，绝对不要把原文当成对你的提问去回答。",
@@ -612,25 +614,40 @@ def _extract_reference_candidates(
     matcher = difflib.SequenceMatcher(None, raw, reference)
     candidates: list[tuple[str, str]] = []
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag != "replace":
+        if tag == "replace":
+            r_core = raw[i1:i2].strip()
+            f_core = reference[j1:j2].strip()
+            if not any(c.isalnum() for c in r_core) or not any(
+                c.isalnum() for c in f_core
+            ):
+                continue
+            has_ascii = any(c.isascii() and c.isalpha() for c in r_core + f_core)
+            max_len = 16 if has_ascii else 6
+            max_diff = 8 if has_ascii else 3
+            if (
+                len(r_core) > max_len
+                or len(f_core) > max_len
+                or abs(len(r_core) - len(f_core)) > max_diff
+            ):
+                continue
+            ri1, ri2 = _expand_span_to_word_boundaries(raw, i1, i2)
+            fj1, fj2 = _expand_span_to_word_boundaries(reference, j1, j2)
+        elif tag == "insert":
+            # Capture missing word prefixes/suffixes (e.g. raw="down" vs ref="markdown").
+            f_core = reference[j1:j2].strip()
+            if not f_core or not any(c.isalnum() for c in f_core):
+                continue
+            if len(f_core) > 6 or i1 >= len(raw):
+                continue
+            if not (
+                (i1 < len(raw) and raw[i1].isalnum())
+                or (i1 > 0 and raw[i1 - 1].isalnum())
+            ):
+                continue
+            ri1, ri2 = _expand_span_to_word_boundaries(raw, i1, i2)
+            fj1, fj2 = _expand_span_to_word_boundaries(reference, j1, j2)
+        else:
             continue
-        r_core = raw[i1:i2].strip()
-        f_core = reference[j1:j2].strip()
-        if not any(c.isalnum() for c in r_core) or not any(
-            c.isalnum() for c in f_core
-        ):
-            continue
-        has_ascii = any(c.isascii() and c.isalpha() for c in r_core + f_core)
-        max_len = 16 if has_ascii else 6
-        max_diff = 8 if has_ascii else 3
-        if (
-            len(r_core) > max_len
-            or len(f_core) > max_len
-            or abs(len(r_core) - len(f_core)) > max_diff
-        ):
-            continue
-        ri1, ri2 = _expand_span_to_word_boundaries(raw, i1, i2)
-        fj1, fj2 = _expand_span_to_word_boundaries(reference, j1, j2)
         pair = (raw[ri1:ri2].strip(), reference[fj1:fj2].strip())
         if pair[0] and pair[1] and pair[0] != pair[1] and pair not in candidates:
             candidates.append(pair)
@@ -703,28 +720,34 @@ def _core_characters(text: str, *, drop_fillers: bool = False) -> list[str]:
     return chars
 
 
-def _is_valid_polish_output(original: str, polished: str) -> bool:
+def _validate_polish_output(original: str, polished: str) -> str | None:
     if not polished:
-        return False
+        return "empty"
     if len(polished) / len(original) < 0.75:
-        return False
+        return "too_short"
     max_length = max(int(len(original) * 1.5), len(original) + 30)
     if len(polished) > max_length:
-        return False
+        return "too_long"
     orig_stripped = original.lstrip()
     for prefix in _ASSISTANT_REPLY_PREFIXES:
         if polished.startswith(prefix) and not orig_stripped.startswith(prefix):
-            return False
+            return "assistant_prefix"
     orig_digits = _DIGIT_SEQUENCE_RE.findall(original)
     if orig_digits:
         out_digits = Counter(_DIGIT_SEQUENCE_RE.findall(polished))
         for number in orig_digits:
             if out_digits[number] <= 0:
-                return False
+                return "digit_changed"
             out_digits[number] -= 1
     for marker in _NEGATION_MARKERS:
         if polished.count(marker) < original.count(marker):
-            return False
+            return "negation_dropped"
+    if (
+        orig_stripped
+        and orig_stripped[0] in _LEADING_SUBJECTS
+        and not polished.lstrip().startswith(orig_stripped[0])
+    ):
+        return "leading_subject_dropped"
     orig_core = _core_characters(original, drop_fillers=True)
     if len(orig_core) >= 4:
         out_counts = Counter(_core_characters(polished, drop_fillers=False))
@@ -732,9 +755,37 @@ def _is_valid_polish_output(original: str, polished: str) -> bool:
         matched = sum(
             min(count, out_counts[ch]) for ch, count in orig_counts.items()
         )
-        if matched / len(orig_core) < 0.55:
-            return False
-    return True
+        min_overlap = 0.70 if len(orig_core) <= 12 else 0.55
+        if matched / len(orig_core) < min_overlap:
+            return "low_char_overlap"
+    return None
+
+
+def _split_long_polish_chunks(
+    text: str,
+    *,
+    max_chars: int = _POLISH_CHUNK_MAX_CHARS,
+) -> list[str]:
+    if len(text) <= max_chars:
+        return [text]
+    chunks: list[str] = []
+    start = 0
+    n = len(text)
+    while start < n:
+        end = min(n, start + max_chars)
+        if end < n:
+            split_at = -1
+            for idx in range(end - 1, start + max_chars // 2, -1):
+                if text[idx] in "。！？.!?\n":
+                    split_at = idx + 1
+                    break
+            if split_at > start:
+                end = split_at
+        piece = text[start:end].strip()
+        if piece:
+            chunks.append(piece)
+        start = end
+    return chunks or [text]
 
 
 def _preserve_terminal_question_mark(original: str, polished: str) -> str:
@@ -800,86 +851,67 @@ class LocalLlmPolisher:
         hotwords = self._load_hotwords_safely()
         cleaned_ref = reference_text.strip()
         system_prompt_template = load_polish_prompt(self._prompt_path)
-        payload: dict[str, object] = {
-            "messages": build_polish_messages(
-                stripped,
-                hotwords=hotwords,
-                reference_text=cleaned_ref,
-                system_prompt_template=system_prompt_template,
-            ),
-            "temperature": 0.0,
-            "max_tokens": max(128, min(1024, int(len(stripped) * 2.2))),
-            "chat_template_kwargs": {"enable_thinking": False},
-        }
         timeout_seconds = max(0.5, self._timeout_ms / 1000.0)
+        chunks = _split_long_polish_chunks(stripped)
         started_at = time.monotonic()
-        try:
-            response = self._http_requester(
-                f"{base_url}/v1/chat/completions",
-                payload,
-                timeout_seconds,
-            )
-            choices = response.get("choices")
-            if not isinstance(choices, list) or not choices:
-                logger.warning("LLM polish returned no choices; falling back")
-                self._emit_outcome(
-                    PolishOutcome(
-                        status="fallback",
-                        elapsed_seconds=time.monotonic() - started_at,
-                        original_length=len(stripped),
-                        output_length=len(stripped),
-                        device=self._server.device,
-                        reason="empty_choices",
-                    )
-                )
-                return text
-            message = choices[0].get("message")
-            if not isinstance(message, dict) or not isinstance(
-                message.get("content"), str
-            ):
-                logger.warning("LLM polish returned invalid message; falling back")
-                self._emit_outcome(
-                    PolishOutcome(
-                        status="fallback",
-                        elapsed_seconds=time.monotonic() - started_at,
-                        original_length=len(stripped),
-                        output_length=len(stripped),
-                        device=self._server.device,
-                        reason="invalid_message",
-                    )
-                )
-                return text
-            polished = _extract_polished_text(message["content"])
-        except Exception as exc:
-            elapsed = time.monotonic() - started_at
-            logger.warning(
-                "LLM polish failed after %.2fs (%s: %s); falling back to raw ASR text",
-                elapsed,
-                type(exc).__name__,
-                exc,
-            )
-            self._emit_outcome(
-                PolishOutcome(
-                    status="fallback",
-                    elapsed_seconds=elapsed,
-                    original_length=len(stripped),
-                    output_length=len(stripped),
-                    device=self._server.device,
-                    reason=type(exc).__name__,
-                )
-            )
-            return text
 
-        elapsed = time.monotonic() - started_at
-        if not _is_valid_polish_output(stripped, polished):
-            logger.warning(
-                "LLM polish output failed validation (orig_len=%d, out_len=%d); "
-                "falling back to raw ASR text | raw=%r | rejected=%r",
+        if len(chunks) > 1:
+            results: list[str] = []
+            any_fallback = False
+            for chunk in chunks:
+                chunk_out, fell_back = self._polish_single_chunk(
+                    chunk,
+                    base_url=base_url,
+                    hotwords=hotwords,
+                    reference_text="",
+                    system_prompt_template=system_prompt_template,
+                    timeout_seconds=timeout_seconds,
+                )
+                results.append(chunk_out)
+                if fell_back:
+                    any_fallback = True
+            polished = "".join(results)
+            elapsed = time.monotonic() - started_at
+            logger.info(
+                "LLM polish completed in %.2fs (device=%s, model=%s, chunks=%d, orig_len=%d, out_len=%d) "
+                "| raw=%r | ref=%r | polished=%r",
+                elapsed,
+                self._server.device.value,
+                self._server.model_id.value,
+                len(chunks),
                 len(stripped),
                 len(polished),
                 stripped,
+                cleaned_ref,
                 polished,
             )
+            status = (
+                "fallback"
+                if any_fallback and polished == stripped
+                else ("unchanged" if polished == stripped else "modified")
+            )
+            self._emit_outcome(
+                PolishOutcome(
+                    status=status,
+                    elapsed_seconds=elapsed,
+                    original_length=len(stripped),
+                    output_length=len(polished),
+                    device=self._server.device,
+                    reason="chunk_fallback" if status == "fallback" else "",
+                )
+            )
+            return polished
+
+        polished, fell_back = self._polish_single_chunk(
+            stripped,
+            base_url=base_url,
+            hotwords=hotwords,
+            reference_text=cleaned_ref,
+            system_prompt_template=system_prompt_template,
+            timeout_seconds=timeout_seconds,
+        )
+        elapsed = time.monotonic() - started_at
+        if fell_back:
             self._emit_outcome(
                 PolishOutcome(
                     status="fallback",
@@ -887,12 +919,11 @@ class LocalLlmPolisher:
                     original_length=len(stripped),
                     output_length=len(polished),
                     device=self._server.device,
-                    reason="validation",
+                    reason="fallback",
                 )
             )
             return text
 
-        polished = _preserve_terminal_question_mark(stripped, polished)
         logger.info(
             "LLM polish completed in %.2fs (device=%s, model=%s, orig_len=%d, out_len=%d) "
             "| raw=%r | ref=%r | polished=%r",
@@ -915,6 +946,70 @@ class LocalLlmPolisher:
             )
         )
         return polished
+
+    def _polish_single_chunk(
+        self,
+        chunk: str,
+        *,
+        base_url: str,
+        hotwords: tuple[str, ...],
+        reference_text: str,
+        system_prompt_template: str,
+        timeout_seconds: float,
+    ) -> tuple[str, bool]:
+        payload: dict[str, object] = {
+            "messages": build_polish_messages(
+                chunk,
+                hotwords=hotwords,
+                reference_text=reference_text,
+                system_prompt_template=system_prompt_template,
+            ),
+            "temperature": 0.0,
+            "max_tokens": max(128, min(768, int(len(chunk) * 2.2))),
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        started_at = time.monotonic()
+        try:
+            response = self._http_requester(
+                f"{base_url}/v1/chat/completions",
+                payload,
+                timeout_seconds,
+            )
+            choices = response.get("choices")
+            if not isinstance(choices, list) or not choices:
+                logger.warning("LLM polish returned no choices; falling back")
+                return chunk, True
+            message = choices[0].get("message")
+            if not isinstance(message, dict) or not isinstance(
+                message.get("content"), str
+            ):
+                logger.warning("LLM polish returned invalid message; falling back")
+                return chunk, True
+            polished = _extract_polished_text(message["content"])
+        except Exception as exc:
+            elapsed = time.monotonic() - started_at
+            logger.warning(
+                "LLM polish failed after %.2fs (%s: %s); falling back to raw ASR text",
+                elapsed,
+                type(exc).__name__,
+                exc,
+            )
+            return chunk, True
+
+        rejection_reason = _validate_polish_output(chunk, polished)
+        if rejection_reason is not None:
+            logger.warning(
+                "LLM polish output failed validation (reason=%s, orig_len=%d, out_len=%d); "
+                "falling back to raw ASR text | raw=%r | rejected=%r",
+                rejection_reason,
+                len(chunk),
+                len(polished),
+                chunk,
+                polished,
+            )
+            return chunk, True
+
+        return _preserve_terminal_question_mark(chunk, polished), False
 
     def _emit_outcome(self, outcome: PolishOutcome) -> None:
         if self._on_polished is None:
@@ -944,10 +1039,21 @@ class LocalLlmPolisher:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with _LOCAL_HTTP_OPENER.open(
-            request, timeout=timeout_seconds
-        ) as response:
-            raw = response.read().decode("utf-8")
+        try:
+            with _LOCAL_HTTP_OPENER.open(
+                request, timeout=timeout_seconds
+            ) as response:
+                raw = response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace").strip()[:200]
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"HTTP {exc.code} {exc.reason}"
+                + (f": {detail}" if detail else "")
+            ) from exc
         parsed = json.loads(raw)
         if not isinstance(parsed, dict):
             raise ValueError("Expected JSON object from llama-server")
