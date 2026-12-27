@@ -82,7 +82,7 @@ class StreamingPreviewEngine:
         if self._vad_model_path is not None and self._vad_model_path.is_file():
             vad_config = sherpa.VadModelConfig()
             vad_config.silero_vad.model = str(self._vad_model_path)
-            vad_config.silero_vad.threshold = 0.35
+            vad_config.silero_vad.threshold = 0.25
             # Keep Silero internal silence hysteresis minimal so UtteranceSegmenter
             # is the single source of truth for pause duration (no double-counting).
             vad_config.silero_vad.min_silence_duration = 0.10
@@ -132,6 +132,9 @@ class StreamingPreviewEngine:
         self._vad_pending = np.empty(0, dtype=np.float32)
         if self._recognizer is None or self._stream is None:
             return ""
+        # Pad 0.5s of trailing zeros so streaming Zipformer flushes its right-context lookahead.
+        tail_pad = np.zeros(int(self._sample_rate * 0.5), dtype=np.float32)
+        self._stream.accept_waveform(self._sample_rate, tail_pad)
         self._stream.input_finished()
         while self._recognizer.is_ready(self._stream):
             self._recognizer.decode_stream(self._stream)

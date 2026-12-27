@@ -20,7 +20,9 @@ from vim2.polish import (
     PolishModelId,
     PolishOutcome,
     PolishUnavailableError,
+    _extract_reference_candidates,
     has_llama_cuda_backend,
+    load_polish_prompt,
     validate_polish_setup,
 )
 from vim2.postprocessing import create_text_postprocessor
@@ -184,7 +186,7 @@ def test_local_polisher_preserves_structured_output_and_injects_hotwords() -> No
         timeout_seconds: float,
     ) -> dict[str, object]:
         assert url.endswith("/v1/chat/completions")
-        assert timeout_seconds == pytest.approx(5.0)
+        assert timeout_seconds == pytest.approx(10.0)
         captured_payloads.append(payload)
         structured = "今天安排：\n1. 完成VIM2语音润色功能\n2. 运行三项回归测试"
         return {
@@ -208,13 +210,19 @@ def test_local_polisher_preserves_structured_output_and_injects_hotwords() -> No
         polisher=polisher,
     )
 
-    result = pipeline.process("今天安排第一完成维爱木二语音润色功能第二运行三项回归测试")
+    result = pipeline.process(
+        "今天安排第一完成维爱木二语音润色功能第二运行三项回归测试",
+        reference_text="今天安排第一完成VIM2语音润色功能第二运行三项回归测试",
+    )
 
     assert polishing_notified == [PolishDevice.CPU]
     assert result == "今天安排：\n1. 完成 VIM2语音润色功能\n2. 运行3项回归测试"
     system_message = captured_payloads[0]["messages"][0]["content"]  # type: ignore[index]
+    user_message = captured_payloads[0]["messages"][1]["content"]  # type: ignore[index]
     assert "VIM2" in system_message
     assert "Fun-ASR" in system_message
+    assert "候选用词：" in user_message
+    assert "“成维爱木二语”或“成VIM2语”" in user_message
     assert captured_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
     assert captured_payloads[0]["temperature"] == 0.0
 
@@ -291,6 +299,101 @@ def test_local_polisher_skips_short_text_and_fails_open_on_error_or_hallucinatio
         },
     )
     assert off_topic_polisher.process(question_raw) == question_raw
+
+    negation_flip_polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=lambda _u, _p, _t: {
+            "choices": [{"message": {"content": "现在发送密码呀"}}]
+        },
+    )
+    assert negation_flip_polisher.process("现在不要发送密码") == "现在不要发送密码"
+
+    digit_corrupt_polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=lambda _u, _p, _t: {
+            "choices": [{"message": {"content": "请拨打 13800138999"}}]
+        },
+    )
+    assert digit_corrupt_polisher.process("请拨打 13800138000") == "请拨打 13800138000"
+
+    qmark_drop_polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=lambda _u, _p, _t: {
+            "choices": [{"message": {"content": "当前这个模型有没有可以进一步提高中英文输入的问题"}}]
+        },
+    )
+    assert (
+        qmark_drop_polisher.process("当前这个模型有没有可以进一步提高中英文输入的问题？")
+        == "当前这个模型有没有可以进一步提高中英文输入的问题？"
+    )
+
+
+def test_extract_reference_candidates_preserves_full_english_words() -> None:
+    pairs = _extract_reference_candidates(
+        "请做一个 cimmit 并检查 Left Alt",
+        "请做一个 commit 并检查 Left Alt",
+    )
+    assert ("cimmit", "commit") in pairs
+
+    mixed = _extract_reference_candidates(
+        "当前这个模型有没有可以进一步提高中频文和输入的问题。",
+        "当前这个模型有没有可以进一步提高中英文",
+    )
+    assert ("中频文", "中英文") in mixed
+
+
+def test_load_polish_prompt_reads_custom_file_and_ignores_comments(
+    tmp_path: Path,
+) -> None:
+    prompt_file = tmp_path / "polish_prompt.txt"
+    prompt_file.write_text(
+        "# comment line\n自定义中英文润色提示词\n",
+        encoding="utf-8",
+    )
+    assert load_polish_prompt(prompt_file) == "自定义中英文润色提示词"
+    assert "中英文混合" in load_polish_prompt(tmp_path / "missing.txt")
+
+
+def test_load_polish_prompt_falls_back_on_invalid_encoding(tmp_path, caplog) -> None:
+    prompt_file = tmp_path / "polish_prompt.txt"
+    prompt_file.write_bytes(b"\xff")
+
+    assert "中英文混合" in load_polish_prompt(prompt_file)
+    assert "Failed to read polish prompt file" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("original", "output"),
+    [
+        ("不要发送密码，也不能删除文件", "发送密码，也不能删除文件"),
+        ("不要发送密码，不要删除文件", "发送密码，不要删除文件"),
+    ],
+)
+def test_local_polisher_rejects_loss_of_individual_negations(original, output) -> None:
+    server = _FakePolishServer()
+    server.configure(PolishDevice.CPU, PolishModelId.QWEN3_1_7B)
+    polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=lambda _u, _p, _t: {
+            "choices": [{"message": {"content": output}}]
+        },
+    )
+
+    assert polisher.process(original) == original
+
+
+@pytest.mark.parametrize("punctuation", ["!", "！"])
+def test_local_polisher_restores_question_from_exclamation(punctuation) -> None:
+    server = _FakePolishServer()
+    server.configure(PolishDevice.CPU, PolishModelId.QWEN3_1_7B)
+    polisher = LocalLlmPolisher(
+        server,  # type: ignore[arg-type]
+        http_requester=lambda _u, _p, _t: {
+            "choices": [{"message": {"content": "现在可以开始吗" + punctuation}}]
+        },
+    )
+
+    assert polisher.process("现在可以开始吗？") == "现在可以开始吗？"
 
 
 def test_controller_switches_polish_device_and_model_without_restarting(

@@ -56,7 +56,9 @@ class AudioRecorder:
         sounddevice: Any | None = None,
         sample_rate: int = 16_000,
         default_input_id: Callable[[], bytes] | None = None,
-        tail_drain_seconds: float = 0.2,
+        tail_drain_seconds: float = 0.25,
+        max_tail_drain_seconds: float = 0.50,
+        tail_speech_rms: float = 0.002,
     ) -> None:
         if sounddevice is None:
             import sounddevice
@@ -65,6 +67,10 @@ class AudioRecorder:
         self._sounddevice = sounddevice
         self._sample_rate = sample_rate
         self._tail_drain_seconds = max(0.0, tail_drain_seconds)
+        self._max_tail_drain_seconds = max(
+            self._tail_drain_seconds, max_tail_drain_seconds
+        )
+        self._tail_speech_rms = max(0.0, tail_speech_rms)
         self._stream: Any | None = None
         self._chunks: list[np.ndarray] = []
         self._base_frame = 0
@@ -310,8 +316,7 @@ class AudioRecorder:
             self._stream = None
             self._sealing = True
         try:
-            if self._tail_drain_seconds > 0:
-                time.sleep(self._tail_drain_seconds)
+            self._drain_tail_audio()
             with self._lock:
                 self._accepting_audio = False
             try:
@@ -326,6 +331,42 @@ class AudioRecorder:
         with self._lock:
             self._sealing = False
             self._sealed = True
+
+    def _drain_tail_audio(self) -> None:
+        if self._tail_drain_seconds <= 0:
+            return
+        started_at = time.monotonic()
+        time.sleep(self._tail_drain_seconds)
+        while (
+            time.monotonic() - started_at < self._max_tail_drain_seconds
+            and self._has_recent_tail_speech()
+        ):
+            remaining = self._max_tail_drain_seconds - (
+                time.monotonic() - started_at
+            )
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+
+    def _has_recent_tail_speech(self) -> bool:
+        if self._tail_speech_rms <= 0:
+            return False
+        window_frames = max(1, int(self._sample_rate * 0.15))
+        with self._lock:
+            if not self._chunks:
+                return False
+            collected: list[np.ndarray] = []
+            needed = window_frames
+            for chunk in reversed(self._chunks):
+                collected.append(chunk)
+                needed -= len(chunk)
+                if needed <= 0:
+                    break
+        recent = np.concatenate(list(reversed(collected)), axis=0).reshape(-1)
+        if recent.size > window_frames:
+            recent = recent[-window_frames:]
+        rms = float(np.sqrt(np.mean(recent.astype(np.float64) ** 2)))
+        return rms >= self._tail_speech_rms
 
     def stop(self) -> AudioArtifact:
         with self._lock:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import threading
 import time
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 from vim2.audio import AudioArtifact, AudioRecorder
 from vim2.config import SettingsRepository
 from vim2.models import ModelId
+from vim2.recognizer import TranscriptionCancelled
 from vim2.session import FinalRecognitionError, VoiceSession
 from vim2.state import AppState, StateMachine
 from vim2.streaming_preview import PreviewStep
@@ -109,9 +111,9 @@ def test_utterance_segmenter_natural_pause_punctuation_cap_and_short_speech():
     # Resume speech after 200ms breath -> still same utterance
     assert seg.feed(loud, start_frame=cursor, is_speech=True, preview_text="你好世界") is None
     cursor += len(loud)
-    # Now 600ms silence -> emits natural pause segment starting at frame 0 (never clips start)
+    # Now 1000ms silence -> emits natural pause segment starting at frame 0 (never clips start)
     span = None
-    for _ in range(3):
+    for _ in range(5):
         span = seg.feed(quiet, start_frame=cursor, is_speech=False, preview_text="你好世界")
         cursor += len(quiet)
         if span is not None:
@@ -128,6 +130,46 @@ def test_utterance_segmenter_natural_pause_punctuation_cap_and_short_speech():
     flushed = seg.flush(12_800)
     assert flushed is not None
     assert flushed.start_frame == 0 and flushed.end_frame == 12_800
+
+    # 2b. Quiet-mic late VAD trigger (e.g. at 7s) still anchors first segment to frame 0
+    seg.reset()
+    late_start = 16_000 * 7
+    seg.feed(loud, start_frame=late_start, is_speech=True, preview_text="菜单项")
+    flushed_late = seg.flush(late_start + len(loud))
+    assert flushed_late is not None
+    assert flushed_late.start_frame == 0 and flushed_late.end_frame == late_start + len(loud)
+
+    # 2c. Inter-segment gap within seamless_gap_ms (e.g. 2s quiet pause) bridges seamlessly
+    seg.reset()
+    cursor = 0
+    for _ in range(5):
+        seg.feed(loud, start_frame=cursor, is_speech=True, preview_text="第一段")
+        cursor += len(loud)
+    span_a = None
+    for _ in range(5):
+        span_a = seg.feed(quiet, start_frame=cursor, is_speech=False, preview_text="第一段")
+        cursor += len(quiet)
+        if span_a is not None:
+            break
+    assert span_a is not None
+    # 2 seconds of silence where VAD stays False before next speech
+    for _ in range(10):
+        assert seg.feed(quiet, start_frame=cursor, is_speech=False, preview_text="") is None
+        cursor += len(quiet)
+    seg.feed(loud, start_frame=cursor, is_speech=True, preview_text="第二段")
+    cursor += len(loud)
+    span_b = seg.flush(cursor)
+    assert span_b is not None
+    assert span_b.start_frame == span_a.end_frame
+
+    # 2d. Quiet mic speech (rms=0.008) at 15s must NOT be sliced mid-word by a fixed 0.015 threshold
+    seg.reset()
+    quiet_speech = np.full(3_200, 0.008, dtype=np.float32)
+    cursor = 0
+    for _ in range(76):  # 15.2s continuous quiet speech
+        emitted = seg.feed(quiet_speech, start_frame=cursor, is_speech=True, preview_text="连续轻声说话")
+        cursor += len(quiet_speech)
+        assert emitted is None
 
     # 3. Comma/semicolon must NEVER split even after 8s; strong period splits only on brief pause
     seg.reset()
@@ -187,12 +229,12 @@ def test_continuous_multi_sentence_and_short_punctuation_pause_guards():
     loud = np.full(1_024, 0.1, dtype=np.float32)  # 64ms
     quiet = np.zeros(1_024, dtype=np.float32)
     cursor = 0
-    # First sentence: 10 * 64ms loud + 10 * 64ms quiet -> emits span 1
+    # First sentence: 10 * 64ms loud + 16 * 64ms quiet -> emits span 1
     span1 = None
     for _ in range(10):
         assert seg.feed(loud, start_frame=cursor, is_speech=True, preview_text="第一句") is None
         cursor += len(loud)
-    for _ in range(10):
+    for _ in range(16):
         span1 = seg.feed(quiet, start_frame=cursor, is_speech=False, preview_text="第一句")
         cursor += len(quiet)
         if span1 is not None:
@@ -307,11 +349,11 @@ def test_stop_recovers_uncovered_trailing_quiet_speech_after_finalized_segment(t
     session = VoiceSession(machine, recorder, _FakeRecognizer(), paster)
     session.start(target_window=1, model_id=ModelId.CPU)
     cb = sd.last_stream.callback
-    # First loud sentence + 600ms silence -> finalized
+    # First loud sentence + 1000ms silence -> finalized
     for _ in range(4):
         cb(np.full((3_200, 1), 0.1, dtype=np.float32), 3_200, None, None)
         session.preview()
-    for _ in range(4):
+    for _ in range(5):
         cb(np.zeros((3_200, 1), dtype=np.float32), 3_200, None, None)
         session.preview()
     # Trailing quiet short sentence (rms=0.02, missed by VAD)
@@ -406,11 +448,11 @@ def test_voice_session_two_pass_releases_pcm_and_blocks_paste_on_failed_segment(
     )
     session.start(target_window=99, model_id=ModelId.GPU)
     cb = sd.last_stream.callback
-    # First sentence: 1.2s loud + 0.6s silence
+    # First sentence: 1.2s loud + 1.0s silence
     for _ in range(6):
         cb(np.full((3_200, 1), 0.1, dtype=np.float32), 3_200, None, None)
         session.preview()
-    for _ in range(3):
+    for _ in range(5):
         cb(np.zeros((3_200, 1), dtype=np.float32), 3_200, None, None)
         session.preview()
     # Second sentence (tail)
@@ -431,7 +473,7 @@ def test_voice_session_two_pass_releases_pcm_and_blocks_paste_on_failed_segment(
     for _ in range(6):
         cb2(np.full((3_200, 1), 0.1, dtype=np.float32), 3_200, None, None)
         session2.preview()
-    for _ in range(3):
+    for _ in range(5):
         cb2(np.zeros((3_200, 1), dtype=np.float32), 3_200, None, None)
         session2.preview()
     for _ in range(4):
@@ -479,3 +521,96 @@ def test_merge_oldest_queued_preserves_order_and_pcm_release_safety():
     assert store.mark_refining(recs[4].key)
     assert store.mark_finalized(recs[4].key, "五")
     assert store.finalized_text() == "一二三四五"
+
+
+def test_join_segment_texts_cleans_boundary_periods_without_dropping_words():
+    from vim2.two_pass import _join_segment_texts
+
+    assert (
+        _join_segment_texts(
+            [
+                "需要清理掉，然后。",
+                "把所有的信息都。",
+                "移动到。",
+                "同目录下面。",
+            ]
+        )
+        == "需要清理掉，然后，把所有的信息都移动到同目录下面。"
+    )
+    assert (
+        _join_segment_texts(["无文字。", "字可提取。"])
+        == "无文字。字可提取。"
+    )
+    assert (
+        _join_segment_texts(["给我一个。", "一个详细的汇总。"])
+        == "给我一个一个详细的汇总。"
+    )
+    assert (
+        _join_segment_texts(["如果原文件存在，也可以。", "可以删除。"])
+        == "如果原文件存在，也可以。可以删除。"
+    )
+    assert (
+        _join_segment_texts(["第一句完了。", "第二句开始。"])
+        == "第一句完了。第二句开始。"
+    )
+
+
+def test_finalized_segments_preserve_legitimate_repeated_words():
+    from vim2.two_pass import SegmentSpan
+
+    store = SegmentStateStore()
+    sid = store.start_session()
+    first = store.add_segment(sid, SegmentSpan(0, 16_000, "", False))
+    second = store.add_segment(sid, SegmentSpan(16_000, 32_000, "", False))
+    assert first is not None and second is not None
+    store.mark_finalized(first.key, "我喜欢北京。")
+    store.mark_finalized(second.key, "北京很美。")
+
+    assert store.finalized_text() == "我喜欢北京。北京很美。"
+
+
+@pytest.mark.parametrize("cancel_retry", [True, False])
+def test_expanded_context_retry_handles_cancellation_and_logs_failure(
+    cancel_retry, caplog
+):
+    from vim2.two_pass import SegmentSpan
+
+    cancel_event = threading.Event()
+
+    class _Recognizer:
+        def __init__(self):
+            self.calls = 0
+
+        def transcribe(self, audio, model_id, *, cancel_event=None):
+            self.calls += 1
+            if self.calls == 1:
+                return "短"
+            if cancel_retry:
+                cancel_event.set()
+                raise TranscriptionCancelled()
+            raise RuntimeError("expanded recognition failed")
+
+    sounddevice = _FakeSoundDevice()
+    recorder = AudioRecorder(sounddevice=sounddevice, tail_drain_seconds=0)
+    recorder.start()
+    sounddevice.last_stream.callback(
+        np.full((24_000, 1), 0.1, dtype=np.float32), 24_000, None, None
+    )
+    session = VoiceSession(StateMachine(), recorder, _Recognizer(), None)
+    sid = session._segment_store.start_session()
+    record = session._segment_store.add_segment(
+        sid, SegmentSpan(8_000, 16_000, "这是完整的预览", False)
+    )
+    work_queue = queue.Queue()
+    work_queue.put(record)
+    work_queue.put(None)
+    try:
+        session._run_two_pass_worker(sid, work_queue, cancel_event)
+        if cancel_retry:
+            assert cancel_event.is_set()
+            assert session._segment_store.finalized_text() == ""
+        else:
+            assert session._segment_store.finalized_text() == "短"
+            assert "expanded recognition failed" in caplog.text
+    finally:
+        recorder.cancel()

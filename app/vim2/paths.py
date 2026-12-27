@@ -17,6 +17,10 @@ class AppPaths:
         return self.config_dir / "hotwords.txt"
 
     @property
+    def polish_prompt_file(self) -> Path:
+        return self.config_dir / "polish_prompt.txt"
+
+    @property
     def polish_models_dir(self) -> Path:
         return self.models_dir / "llm-polish"
 

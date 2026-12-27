@@ -577,14 +577,27 @@ class VoiceSession:
             if tail is not None:
                 self._recorder.discard(tail)
 
-    def _complete(self, text: str, *, manage_state: bool = True) -> str:
+    def _complete(
+        self,
+        text: str,
+        *,
+        manage_state: bool = True,
+        reference_text: str = "",
+    ) -> str:
         if self._pending_audio is None or self._target_window is None:
             raise RuntimeError("Recognition session data is incomplete")
         artifact = self._pending_audio
         try:
             if self._shutting_down:
                 return ""
-            formatted_text = self._text_postprocessor.process(text)
+            if reference_text and isinstance(
+                self._text_postprocessor, TextPostProcessingPipeline
+            ):
+                formatted_text = self._text_postprocessor.process(
+                    text, reference_text=reference_text
+                )
+            else:
+                formatted_text = self._text_postprocessor.process(text)
             if formatted_text and not self._shutting_down:
                 self._paster.paste(formatted_text, self._target_window)
             return formatted_text
@@ -645,6 +658,7 @@ class VoiceSession:
         self._two_pass_retry_pending = False
         self._segmenter.reset()
         self._pass1_cursor = 0
+        self._last_pass1_text = ""
         self._two_pass_session_id = self._segment_store.start_session()
         preview_engine = getattr(self._recognizer, "preview_engine", None)
         if preview_engine is not None:
@@ -688,6 +702,14 @@ class VoiceSession:
                 text = step.text
                 is_speech = step.is_speech
                 is_endpoint = step.is_endpoint
+                if text and len(text) > len(self._last_pass1_text):
+                    sub_rms = float((sub.astype("float64") ** 2).mean() ** 0.5)
+                    if sub_rms >= 0.0012:
+                        # Pass-1 streaming text growth on non-silent audio is a direct
+                        # speech signal even if VAD missed quiet speech.
+                        is_speech = True
+                if text:
+                    self._last_pass1_text = text
             else:
                 rms = float((sub.astype("float64") ** 2).mean() ** 0.5)
                 text = ""
@@ -702,6 +724,7 @@ class VoiceSession:
                 is_endpoint=is_endpoint,
             )
             if span is not None:
+                self._last_pass1_text = ""
                 if preview_engine is not None:
                     preview_engine.reset_utterance()
                 logging.getLogger(__name__).info(
@@ -762,15 +785,100 @@ class VoiceSession:
             finally:
                 self._recorder.discard(audio)
 
+            # Cross-check Pass 2 completeness against Pass 1 preview; if Pass 2 dropped
+            # more than half of a non-trivial preview, retry once with expanded context.
+            preview_core = self._core_char_count(item.preview_text)
+            refined_core = self._core_char_count(text)
+            if preview_core >= 4 and refined_core < preview_core * 0.5:
+                try:
+                    recovered = self._retry_segment_with_expanded_context(
+                        item,
+                        transcribe_segment=transcribe_segment,
+                        cancel_event=cancel_event,
+                        sample_rate=audio.sample_rate,
+                    )
+                except TranscriptionCancelled:
+                    return
+                if recovered is not None and self._core_char_count(recovered) > refined_core:
+                    logging.getLogger(__name__).info(
+                        "Two-pass segment recovered via expanded context: id=%d "
+                        "preview_chars=%d before=%d after=%d",
+                        item.key.segment_id,
+                        preview_core,
+                        refined_core,
+                        self._core_char_count(recovered),
+                    )
+                    text = recovered
+
             logging.getLogger(__name__).info(
-                "Two-pass segment refined: id=%d dur=%.2fs refine=%.2fs chars=%d",
+                "Two-pass segment refined: id=%d dur=%.2fs refine=%.2fs chars=%d "
+                "| pass1=%r | pass2=%r",
                 item.key.segment_id,
                 audio.duration_seconds,
                 monotonic() - t_refine,
                 len(text),
+                item.preview_text,
+                text,
             )
             if self._segment_store.mark_finalized(item.key, text):
                 self._release_safe_pcm()
+
+    @staticmethod
+    def _core_char_count(text: str) -> int:
+        return sum(1 for ch in text if ch.isalnum())
+
+    def _retry_segment_with_expanded_context(
+        self,
+        item: SegmentRecord,
+        *,
+        transcribe_segment,
+        cancel_event: threading.Event,
+        sample_rate: int,
+    ) -> str | None:
+        pad_frames = int(sample_rate * 0.5)
+        base_frame = getattr(self._recorder, "base_frame", 0)
+        captured_frames = getattr(self._recorder, "captured_frames", item.end_frame)
+        prev_end, next_start = self._segment_store.neighbor_bounds(
+            item.key.segment_id
+        )
+        lower_bound = max(base_frame, prev_end)
+        upper_bound = (
+            min(captured_frames, next_start)
+            if next_start is not None
+            else captured_frames
+        )
+        exp_start = max(lower_bound, item.start_frame - pad_frames)
+        exp_end = min(upper_bound, item.end_frame + pad_frames)
+        if exp_end <= exp_start or (
+            exp_start == item.start_frame and exp_end == item.end_frame
+        ):
+            return None
+        try:
+            expanded = self._recorder.read_range(exp_start, exp_end)
+        except (RuntimeError, ValueError):
+            logging.getLogger(__name__).warning(
+                "Unable to read expanded context for segment %d",
+                item.key.segment_id,
+                exc_info=True,
+            )
+            return None
+        try:
+            return transcribe_segment(
+                expanded,
+                self._model_id or ModelId.GPU,
+                cancel_event=cancel_event,
+            )
+        except TranscriptionCancelled:
+            raise
+        except RECOGNITION_ERRORS:
+            logging.getLogger(__name__).warning(
+                "Expanded-context recognition failed for segment %d",
+                item.key.segment_id,
+                exc_info=True,
+            )
+            return None
+        finally:
+            self._recorder.discard(expanded)
 
     def _release_safe_pcm(self) -> None:
         release_before = getattr(self._recorder, "release_before", None)
@@ -798,14 +906,24 @@ class VoiceSession:
                 self._recorder.discard(tail)
             self._pass1_cursor = end_frame
         preview_engine = getattr(self._recognizer, "preview_engine", None)
+        flushed_preview = ""
         if preview_engine is not None:
-            flushed = preview_engine.flush()
-            if flushed:
+            flushed_preview = preview_engine.flush()
+            if flushed_preview:
                 self._segment_store.set_active_preview(
-                    self._two_pass_session_id, flushed
+                    self._two_pass_session_id, flushed_preview
                 )
         final_span = self._segmenter.flush(end_frame)
         if final_span is not None:
+            if flushed_preview:
+                from vim2.two_pass import SegmentSpan
+
+                final_span = SegmentSpan(
+                    start_frame=final_span.start_frame,
+                    end_frame=final_span.end_frame,
+                    preview_text=flushed_preview,
+                    forced_split=final_span.forced_split,
+                )
             self._enqueue_two_pass_span(final_span)
         else:
             # Fallback: never silently drop uncovered non-silent audio (first OR trailing short speech)
@@ -823,6 +941,7 @@ class VoiceSession:
             if end_frame > uncovered_start:
                 chunk_frames = 16_000 * 18
                 read_range = getattr(self._recorder, "read_range", None)
+                fallback_spans: list[tuple[int, int]] = []
                 for seg_start in range(uncovered_start, end_frame, chunk_frames):
                     seg_end = min(end_frame, seg_start + chunk_frames)
                     if seg_end <= seg_start:
@@ -837,11 +956,17 @@ class VoiceSession:
                         self._recorder.discard(probe)
                         if not has_signal:
                             continue
+                    fallback_spans.append((seg_start, seg_end))
+                for idx, (seg_start, seg_end) in enumerate(fallback_spans):
                     self._enqueue_two_pass_span(
                         SegmentSpan(
                             start_frame=seg_start,
                             end_frame=seg_end,
-                            preview_text="",
+                            preview_text=(
+                                flushed_preview
+                                if idx == len(fallback_spans) - 1
+                                else ""
+                            ),
                             forced_split=False,
                         )
                     )
@@ -882,6 +1007,7 @@ class VoiceSession:
             raise FinalRecognitionError(message)
 
         text = self._segment_store.finalized_text()
+        reference_text = self._segment_store.preview_reference_text()
         if not text and artifact.samples.size > 0:
             peak_rms = self._peak_window_rms(
                 artifact.samples, artifact.sample_rate
@@ -896,7 +1022,11 @@ class VoiceSession:
                 "Two-pass finalized: frames=%d chars=%d", end_frame, len(text)
             )
         self._pending_audio = artifact
-        result = self._complete(text, manage_state=manage_state)
+        result = self._complete(
+            text,
+            manage_state=manage_state,
+            reference_text=reference_text,
+        )
         self._segment_store.cleanup_draft(self._two_pass_session_id)
         return result
 

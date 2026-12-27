@@ -288,6 +288,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         hotwords_provider=lambda: HotwordRepository(
             paths.hotwords_file
         ).load().entries,
+        prompt_path=paths.polish_prompt_file,
         timeout_ms=settings.polish_timeout_ms,
         on_polishing=polish_bridge.polishing_started.emit,
         on_polished=polish_bridge.polishing_finished.emit,

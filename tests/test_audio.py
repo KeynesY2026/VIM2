@@ -527,6 +527,28 @@ def test_seal_drains_trailing_audio_callbacks_before_stopping_stream() -> None:
     )
 
 
+def test_seal_extends_drain_adaptively_when_tail_speech_is_active() -> None:
+    import time
+
+    backend = FakeSoundDevice()
+    recorder = AudioRecorder(
+        sounddevice=backend,
+        tail_drain_seconds=0.03,
+        max_tail_drain_seconds=0.12,
+        tail_speech_rms=0.01,
+    )
+    recorder.start()
+    assert backend.stream is not None
+    callback = backend.stream.kwargs["callback"]
+    callback(np.full((1_600, 1), 0.05, dtype=np.float32), 1_600, None, None)
+
+    t0 = time.monotonic()
+    recorder.seal()
+    elapsed = time.monotonic() - t0
+    assert elapsed >= 0.10
+    recorder.cancel()
+
+
 def test_seal_closes_stream_when_stopping_fails() -> None:
     backend = FakeSoundDevice()
     recorder = AudioRecorder(sounddevice=backend)

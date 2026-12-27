@@ -14,9 +14,13 @@ class TextPostProcessingPipeline:
     def __init__(self, processors: Iterable[TextPostProcessor] = ()) -> None:
         self._processors = tuple(processors)
 
-    def process(self, text: str) -> str:
+    def process(self, text: str, *, reference_text: str = "") -> str:
         for processor in self._processors:
-            text = processor.process(text)
+            with_ref = getattr(processor, "process_with_reference", None)
+            if reference_text and callable(with_ref):
+                text = with_ref(text, reference_text=reference_text)
+            else:
+                text = processor.process(text)
         return format_mixed_language_spacing(text)
 
 

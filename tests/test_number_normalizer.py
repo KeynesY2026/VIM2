@@ -190,6 +190,8 @@ def test_still_normalizes_two_char_digits_not_followed_by_chinese_noun() -> None
         ("138001380幺0", "13800138010"),
         ("验证码是幺 二 三", "验证码是123"),
         ("老幺和幺妹别出幺蛾子", "老幺和幺妹别出幺蛾子"),
+        ("通常会说同意而不是统一。", "通常会说同意而不是统一。"),
+        ("这是唯一且单一的方案，周一逐一核对。", "这是唯一且单一的方案，周一逐一核对。"),
     ],
 )
 def test_normalizes_yao_in_digit_sequences_without_affecting_ordinary_words(

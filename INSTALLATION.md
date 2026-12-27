@@ -162,7 +162,7 @@ curl.exe -fL -o .\.models\llm-polish\Qwen3-1.7B-Q4_K_M.gguf "https://modelscope.
 
 3. **开启与切换**：
    - 启动 VIM2 后，右键托盘图标 → **“文字润色”**，可直接在 `关闭 / CPU / GPU` 之间即时切换，仅在后台重启 `llama-server`，无需重启 VIM2。
-   - 也可以在 `config\settings.json`（或 `~/.vim2/settings.local.json`）中预设 `polish_device`（`off` / `cpu` / `gpu`）、`polish_model`（`qwen3-1.7b-q4`）和 `polish_timeout_ms`（默认 `5000`）。
+   - 也可以在 `config\settings.json`（或 `~/.vim2/settings.local.json`）中预设 `polish_device`（`off` / `cpu` / `gpu`）、`polish_model`（`qwen3-1.7b-q4`）和 `polish_timeout_ms`（默认 `10000`，已有配置不自动改写）。
 
 ## 7. 检查安装
 
@@ -180,7 +180,7 @@ python -m vim2 --check
 1. 双击 `Start.cmd`。
 2. 等待托盘中的 VIM2 图标变为绿色。
 3. 打开记事本并点击输入位置。
-4. 按一次右 Alt 开始录音，说话后再按一次右 Alt。
+4. 按一次配置的录音热键（仓库自带配置为右 Ctrl）开始录音，说话后再按一次相同热键。
 5. 等待识别，文字会自动粘贴到记事本。
 
 录音期间按 Esc 可取消。如果 Windows 询问麦克风权限，请允许桌面应用访问麦克风。以后只需双击 `Start.cmd`。

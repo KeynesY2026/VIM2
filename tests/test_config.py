@@ -67,7 +67,7 @@ def test_settings_round_trip_in_portable_config_directory(tmp_path: Path) -> Non
         "normalize_numbers": False,
         "polish_device": "off",
         "polish_model": "qwen3-1.7b-q4",
-        "polish_timeout_ms": 5000,
+        "polish_timeout_ms": 10000,
     }
 
 

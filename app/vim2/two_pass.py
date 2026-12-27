@@ -12,6 +12,66 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 _PUNCTUATION_BREAKS = frozenset("。！？.!?")
+_JOIN_STRIP_PERIOD_SUFFIXES = (
+    "的",
+    "都",
+    "把",
+    "在",
+    "到",
+    "和",
+    "与",
+    "及",
+    "以及",
+    "关于",
+    "一个",
+    "这个",
+    "那个",
+    "所有",
+    "全部",
+)
+_JOIN_COMMA_PERIOD_SUFFIXES = (
+    "然后",
+    "但是",
+    "所以",
+    "因为",
+    "如果",
+    "或者",
+    "而且",
+    "并且",
+    "第一",
+    "第二",
+    "第三",
+    "首先",
+    "其次",
+    "最后",
+    "比如",
+    "例如",
+    "另外",
+)
+
+
+def _join_segment_texts(segments: list[str]) -> str:
+    """Merge Pass-2 outputs while cleaning incomplete phrase boundary periods."""
+    merged = ""
+    for raw_seg in segments:
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        if not merged:
+            merged = seg
+            continue
+
+        if merged.endswith(("。", ".")):
+            stem = merged[:-1]
+            if any(stem.endswith(suffix) for suffix in _JOIN_STRIP_PERIOD_SUFFIXES):
+                merged = stem + seg
+                continue
+            if any(stem.endswith(suffix) for suffix in _JOIN_COMMA_PERIOD_SUFFIXES):
+                merged = f"{stem}，{seg}"
+                continue
+
+        merged += seg
+    return merged
 
 
 class SegmentStatus(StrEnum):
@@ -61,12 +121,13 @@ class UtteranceSegmenter:
         sample_rate: int = 16_000,
         pre_roll_ms: int = 600,
         post_roll_ms: int = 200,
-        silence_commit_ms: int = 550,
+        silence_commit_ms: int = 950,
         min_commit_speech_ms: int = 300,
         punctuation_commit_ms: int = 8_000,
         punctuation_pause_ms: int = 160,
         soft_max_ms: int = 15_000,
         hard_max_ms: int = 18_000,
+        seamless_gap_ms: int = 6_000,
     ) -> None:
         self._sample_rate = sample_rate
         self._pre_roll_frames = int(sample_rate * pre_roll_ms / 1000)
@@ -77,6 +138,7 @@ class UtteranceSegmenter:
         self._punctuation_pause_frames = int(sample_rate * punctuation_pause_ms / 1000)
         self._soft_max_frames = int(sample_rate * soft_max_ms / 1000)
         self._hard_max_frames = int(sample_rate * hard_max_ms / 1000)
+        self._seamless_gap_frames = int(sample_rate * seamless_gap_ms / 1000)
         self.reset()
 
     @property
@@ -95,6 +157,7 @@ class UtteranceSegmenter:
         self._last_emitted_end_frame = 0
         self._last_preview = ""
         self._has_any_speech = False
+        self._seg_peak_rms = 0.0
 
     def feed(
         self,
@@ -114,17 +177,31 @@ class UtteranceSegmenter:
         if cleaned_preview:
             self._last_preview = cleaned_preview
 
+        rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
         if is_speech:
             self._has_any_speech = True
             if self._seg_start_frame is None:
-                if self._last_emitted_end_frame == 0 and start_frame <= self._sample_rate:
-                    # Never clip opening words of a recording when VAD triggers slightly late.
+                if (
+                    self._last_emitted_end_frame == 0
+                    and start_frame <= self._soft_max_frames
+                ):
+                    # Never drop opening speech when VAD triggers late on quiet mics.
                     self._seg_start_frame = 0
+                elif (
+                    self._last_emitted_end_frame > 0
+                    and start_frame - self._last_emitted_end_frame
+                    <= self._seamless_gap_frames
+                ):
+                    # Bridge normal inter-segment pauses seamlessly so quiet mid-utterance
+                    # words missed by VAD never fall into an uncovered gap.
+                    self._seg_start_frame = self._last_emitted_end_frame
                 else:
                     self._seg_start_frame = max(
                         self._last_emitted_end_frame,
                         start_frame - self._pre_roll_frames,
                     )
+            if rms > self._seg_peak_rms:
+                self._seg_peak_rms = rms
             self._speech_frames += frame_count
             self._trailing_silence_frames = 0
         else:
@@ -159,10 +236,15 @@ class UtteranceSegmenter:
         ):
             return self._emit(end_frame, forced=False)
 
-        # 3. Soft valley cut (15-18s) and hard cap (18s) to stay well under 30s model limit
+        # 3. Soft valley cut (15-18s) using relative energy valley so quiet mics are
+        # not sliced mid-word by a fixed RMS threshold, plus hard cap (18s).
         if seg_duration >= self._soft_max_frames:
-            rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
-            if rms < 0.015 or seg_duration >= self._hard_max_frames:
+            valley_threshold = max(0.001, self._seg_peak_rms * 0.25)
+            if (
+                not is_speech
+                or rms <= valley_threshold
+                or seg_duration >= self._hard_max_frames
+            ):
                 return self._emit(end_frame, forced=True)
 
         return None
@@ -191,6 +273,7 @@ class UtteranceSegmenter:
         self._trailing_silence_frames = 0
         self._last_preview = ""
         self._has_any_speech = False
+        self._seg_peak_rms = 0.0
         return span
 
 
@@ -420,13 +503,41 @@ class SegmentStateStore:
                 for rec in self._records.values()
             )
 
+    def neighbor_bounds(
+        self,
+        segment_id: int,
+    ) -> tuple[int, int | None]:
+        with self._lock:
+            prev_end = 0
+            next_start: int | None = None
+            for sid in sorted(self._records):
+                rec = self._records[sid]
+                if rec.status is SegmentStatus.SUPERSEDED:
+                    continue
+                if sid < segment_id:
+                    prev_end = max(prev_end, rec.end_frame)
+                elif sid > segment_id:
+                    next_start = rec.start_frame
+                    break
+            return prev_end, next_start
+
     def finalized_text(self) -> str:
         with self._lock:
-            return "".join(
+            segments = [
                 self._records[sid].final_text
                 for sid in sorted(self._records)
                 if self._records[sid].status is SegmentStatus.FINALIZED
                 and self._records[sid].final_text
+            ]
+            return _join_segment_texts(segments)
+
+    def preview_reference_text(self) -> str:
+        with self._lock:
+            return "".join(
+                self._records[sid].preview_text.strip()
+                for sid in sorted(self._records)
+                if self._records[sid].status is SegmentStatus.FINALIZED
+                and self._records[sid].preview_text.strip()
             )
 
     def cleanup_draft(self, session_id: int) -> None:

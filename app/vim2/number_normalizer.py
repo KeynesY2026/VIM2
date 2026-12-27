@@ -33,6 +33,9 @@ _QUANTITY_SUFFIXES = frozenset(
 _SINGLE_YI_PRESERVE_CLASSIFIERS = frozenset(
     "个只本件次章页项位名人台套张"
 )
+_SINGLE_YI_COMPOUND_PREFIXES = frozenset(
+    "统唯单专逐不同初周归合划纯齐均大太"
+)
 _SHIFEN_QUANTITY_FOLLOWERS = frozenset("钟之")
 _APPROXIMATE_CHINESE_PAIRS = frozenset(
     {
@@ -195,6 +198,12 @@ def _should_preserve_chinese_token(
         ):
             return True
     if token == "一" and next_character in _SINGLE_YI_PRESERVE_CLASSIFIERS:
+        return True
+    if (
+        token == "一"
+        and prev_character in _SINGLE_YI_COMPOUND_PREFIXES
+        and next_character not in _QUANTITY_SUFFIXES
+    ):
         return True
     if (
         len(token) == 1

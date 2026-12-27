@@ -438,8 +438,6 @@ class DesktopView:
         self.tray = QSystemTrayIcon()
         self._last_tray_message: tuple[str, float] | None = None
         self.menu = QMenu()
-        self.status_action = QAction("VIM2：启动中")
-        self.status_action.setEnabled(False)
         self.model_menu = self.menu.addMenu("模型：待加载")
         self.polish_menu = self.menu.addMenu("文字润色：关闭")
         self.microphone_menu = self.menu.addMenu("麦克风：待检测")
@@ -476,8 +474,6 @@ class DesktopView:
         self.about_action = QAction("关于")
         self.exit_action = QAction("退出")
 
-        self.menu.addAction(self.status_action)
-        self.menu.addSeparator()
         self.model_menu.addAction(self.cpu_model_action)
         self.model_menu.addSeparator()
         self.model_menu.addAction(self.gpu_model_action)
@@ -794,7 +790,6 @@ class DesktopView:
             self._rendered_tooltip = tooltip
         if state_changed:
             capabilities = UiCapabilities.for_state(state)
-            self.status_action.setText(f"VIM2：{self._state_label(state)}")
             self.model_menu.setEnabled(capabilities.can_switch_model)
             self.polish_menu.setEnabled(capabilities.can_switch_model)
             for action in (
@@ -1003,21 +998,6 @@ class DesktopView:
     def _on_max_duration(self) -> None:
         if self._controller is not None:
             self._controller.toggle_recording()
-
-    @staticmethod
-    def _state_label(state: AppState) -> str:
-        return {
-            AppState.STARTING: "启动中",
-            AppState.MODEL_LOADING: "模型加载中",
-            AppState.READY: "就绪",
-            AppState.RECORDING: "录音中",
-            AppState.LIVE_TRANSCRIBING: "实时识别中",
-            AppState.FINALIZING: "最终识别中",
-            AppState.RETRY_PENDING: "等待重试",
-            AppState.MODEL_SWITCHING: "模型切换中",
-            AppState.ERROR: "错误",
-            AppState.EXITING: "退出中",
-        }[state]
 
     def _show_about(self) -> None:
         QMessageBox.information(
