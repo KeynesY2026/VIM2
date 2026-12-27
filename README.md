@@ -33,8 +33,8 @@ python -m vim2 --check
 ## 使用
 
 1. 点击任意应用中要输入文字的位置。
-2. 按一次配置的录音热键（仓库自带配置为右 Ctrl）或左键单击 VIM2 托盘图标开始录音。
-3. 再按一次相同热键或再次左键单击停止；识别完成后文字会自动粘贴。
+2. 按一次右 Alt 或左键单击 VIM2 托盘图标开始录音。
+3. 再按一次右 Alt 或再次左键单击停止；识别完成后文字会自动粘贴。
 4. 在本地应用中，录音期间按 Esc 可取消，不会识别或粘贴文字。
 
 右键单击托盘图标可以查看当前麦克风、切换输入设备或模型、编辑热词或退出；单击托盘开始或停止录音后，会自动切回刚才使用的应用。双击图标不会额外触发录音。
@@ -82,7 +82,7 @@ python -m vim2 --check
 在 `config/hotwords.txt` 中每行填写一个人名、产品名或专业术语。通过托盘的“打开热词文件”使用记事本编辑；关闭记事本进程后，VIM2 会自动检测修改时间并刷新热词，也可通过托盘“重新加载热词”手动刷新。GPU 模式使用 `Fun-ASR-Nano-2512` 原生中文热词上下文 Prompt 注入词条；CPU 模式沿用 `sherpa-onnx` 热词配置。
 
 - `config/settings.json`：模型、实时预览设置、数字后处理开关 `normalize_numbers` 与文字润色配置 `polish_device`（`off` / `cpu` / `gpu`）、`polish_model`（`qwen3-1.7b-q4`）、`polish_timeout_ms`（默认 `10000`，已有配置不自动改写）；`max_recording_seconds` 允许 `0` 或 `1–300`，统一流式模式下默认不限时长。
-- `config/hotkey.conf`：全局热键，仓库自带配置为 `RightCtrl`；文件缺失时程序默认使用 `RightAlt`。
+- `config/hotkey.conf`：全局热键，默认是 `RightAlt`。
 - `config/hotwords.txt`：一行一个热词或短语。
 - `config/polish_prompt.txt`：UTF-8 编码的本地文字润色系统提示词模板，支持直接编辑（忽略 `#` 注释行，保存后下次录音自动热生效，无需重启 VIM2）；缺失或空白时使用内置提示词，读取或编码错误会记录警告并回退到内置提示词。
 
