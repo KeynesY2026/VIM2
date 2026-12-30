@@ -67,6 +67,47 @@ class PublicPlaceSegmentPreparer:
     def has_gpu_separator(self) -> bool:
         return self._separator is not None and self._separator.is_available
 
+    @property
+    def can_separate_live(self) -> bool:
+        return (
+            self._separator is not None
+            and self._separator.is_available
+            and self._speaker_guard.has_reference
+        )
+
+    def separate_block_for_preview(
+        self,
+        samples: np.ndarray,
+        sample_rate: int = 16_000,
+    ) -> tuple[np.ndarray, bool] | None:
+        """Separate a ~1.5s live block on GPU for Pass-1 preview & VAD.
+
+        Returns `(primary_track, has_primary)` when GPU separation succeeded, or
+        `None` when unavailable (caller falls back to mixed-audio Pass-1).
+        """
+        if not self.can_separate_live or self._separator is None:
+            return None
+        pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if pcm.size / max(1, sample_rate) < 0.6:
+            return None
+        separated = self._separator.separate(pcm, sample_rate)
+        if separated is None:
+            return None
+        spk0, spk1 = separated
+        s0 = self._speaker_guard.score_track(spk0, sample_rate)
+        s1 = self._speaker_guard.score_track(spk1, sample_rate)
+        candidates: list[tuple[float, np.ndarray]] = []
+        if s0 is not None:
+            candidates.append((s0, spk0))
+        if s1 is not None:
+            candidates.append((s1, spk1))
+        if not candidates:
+            return np.zeros_like(pcm), False
+        best_sim, best_track = max(candidates, key=lambda item: item[0])
+        if best_sim < self._speaker_guard.similarity_threshold:
+            return np.zeros_like(pcm), False
+        return best_track, True
+
     def reset_session(self) -> None:
         self._speaker_guard.reset_session()
 

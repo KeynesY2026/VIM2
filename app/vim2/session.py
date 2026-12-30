@@ -902,22 +902,62 @@ class VoiceSession:
             getattr(self._recorder, "captured_frames", 0),
         )
 
+    def _uses_gpu_pass1_separation(self) -> bool:
+        return (
+            self._public_place_mode
+            and self._segment_preparer is not None
+            and bool(getattr(self._segment_preparer, "can_separate_live", False))
+        )
+
     def _step_two_pass_preview(self) -> str:
         end_frame = getattr(self._recorder, "captured_frames", 0)
         if end_frame > self._pass1_cursor and callable(
             getattr(self._recorder, "read_range", None)
         ):
+            # In GPU Public-Place Mode with MossFormer2 available, batch ~1.5s
+            # blocks (~120ms CUDA) so Pass-1 preview & VAD receive clean
+            # separated primary-speaker audio instead of the raw mixture.
+            if self._uses_gpu_pass1_separation():
+                min_block = int(16_000 * 1.5)
+                if end_frame - self._pass1_cursor < min_block:
+                    finalized, pending, active = self._segment_store.render_layers()
+                    return f"{finalized}{pending}{active}"
             delta = self._recorder.read_range(self._pass1_cursor, end_frame)
             try:
                 effective = self._ingest_two_pass_delta(delta)
-                self._consume_two_pass_chunk(effective)
+                pass1_input = self._prepare_pass1_block(effective)
+                self._consume_two_pass_chunk(
+                    pass1_input,
+                    skip_speaker_gate=(pass1_input is not effective),
+                )
             finally:
                 self._recorder.discard(delta)
             self._pass1_cursor = end_frame
         finalized, pending, active = self._segment_store.render_layers()
         return f"{finalized}{pending}{active}"
 
-    def _consume_two_pass_chunk(self, delta: AudioArtifact) -> None:
+    def _prepare_pass1_block(self, effective: AudioArtifact) -> AudioArtifact:
+        if not self._uses_gpu_pass1_separation() or self._segment_preparer is None:
+            return effective
+        sep_fn = getattr(
+            self._segment_preparer, "separate_block_for_preview", None
+        )
+        if not callable(sep_fn):
+            return effective
+        result = sep_fn(effective.samples, effective.sample_rate)
+        if result is None:
+            return effective
+        clean_samples, _has_primary = result
+        return AudioArtifact(
+            clean_samples,
+            effective.sample_rate,
+            effective.warnings,
+            start_frame=effective.start_frame,
+        )
+
+    def _consume_two_pass_chunk(
+        self, delta: AudioArtifact, *, skip_speaker_gate: bool = False
+    ) -> None:
         if delta.frame_count == 0:
             return
         preview_engine = getattr(self._recognizer, "preview_engine", None)
@@ -927,7 +967,7 @@ class VoiceSession:
         for offset in range(0, delta.frame_count, subchunk_frames):
             sub = delta.samples[offset : offset + subchunk_frames]
             sub_start = delta.start_frame + offset
-            was_blocked = self._pass1_speaker_blocked
+            was_blocked = False if skip_speaker_gate else self._pass1_speaker_blocked
             if preview_engine is not None:
                 # When Pass-1 speaker gate has identified a bystander, feed silence
                 # to Zipformer so bystander words do not accumulate in preview/logs,
@@ -959,60 +999,65 @@ class VoiceSession:
                 text = ""
                 is_speech = rms >= 0.002
                 is_endpoint = False
-            self._update_pass1_speaker_gate(
-                end_frame=sub_start + len(sub),
-                sample_rate=delta.sample_rate,
-                is_speech=is_speech,
-            )
-            if (
-                not was_blocked
-                and self._pass1_speaker_blocked
-                and preview_engine is not None
-            ):
-                if self._last_pass1_text:
-                    self._pass1_frozen_prefix = (
-                        f"{self._pass1_frozen_prefix}{self._last_pass1_text}"
-                    )
-                preview_engine.reset_utterance()
-                self._last_pass1_text = ""
-            elif (
-                was_blocked
-                and not self._pass1_speaker_blocked
-                and preview_engine is not None
-            ):
-                # Back-feed the opening ~0.8s that was held during initial verification
-                # so Pass-1 ref text does not miss the first words of the sentence.
-                active_start = self._segmenter.active_start_frame
-                cur_end = sub_start + len(sub)
-                back_start = max(
-                    active_start if active_start is not None else 0,
-                    cur_end - int(delta.sample_rate * 0.8),
-                )
-                if cur_end > back_start:
-                    try:
-                        back_art = self._read_two_pass_range(back_start, cur_end)
-                    except (RuntimeError, ValueError):
-                        back_art = None
-                    if back_art is not None and back_art.frame_count > 0:
-                        try:
-                            accept_rec = getattr(
-                                preview_engine, "accept_recognizer_only", None
-                            )
-                            if callable(accept_rec):
-                                text = accept_rec(back_art.samples)
-                            else:
-                                back_step = preview_engine.accept_chunk(
-                                    back_art.samples
-                                )
-                                text = back_step.text
-                            if text:
-                                self._last_pass1_text = text
-                        finally:
-                            self._recorder.discard(back_art)
-            if self._pass1_speaker_blocked:
-                display_text = self._pass1_frozen_prefix
-            else:
+            if skip_speaker_gate:
+                self._pass1_speaker_blocked = False
+                self._pass1_speaker_reject_streak = 0
                 display_text = f"{self._pass1_frozen_prefix}{text}"
+            else:
+                self._update_pass1_speaker_gate(
+                    end_frame=sub_start + len(sub),
+                    sample_rate=delta.sample_rate,
+                    is_speech=is_speech,
+                )
+                if (
+                    not was_blocked
+                    and self._pass1_speaker_blocked
+                    and preview_engine is not None
+                ):
+                    if self._last_pass1_text:
+                        self._pass1_frozen_prefix = (
+                            f"{self._pass1_frozen_prefix}{self._last_pass1_text}"
+                        )
+                    preview_engine.reset_utterance()
+                    self._last_pass1_text = ""
+                elif (
+                    was_blocked
+                    and not self._pass1_speaker_blocked
+                    and preview_engine is not None
+                ):
+                    # Back-feed the opening ~0.8s that was held during initial verification
+                    # so Pass-1 ref text does not miss the first words of the sentence.
+                    active_start = self._segmenter.active_start_frame
+                    cur_end = sub_start + len(sub)
+                    back_start = max(
+                        active_start if active_start is not None else 0,
+                        cur_end - int(delta.sample_rate * 0.8),
+                    )
+                    if cur_end > back_start:
+                        try:
+                            back_art = self._read_two_pass_range(back_start, cur_end)
+                        except (RuntimeError, ValueError):
+                            back_art = None
+                        if back_art is not None and back_art.frame_count > 0:
+                            try:
+                                accept_rec = getattr(
+                                    preview_engine, "accept_recognizer_only", None
+                                )
+                                if callable(accept_rec):
+                                    text = accept_rec(back_art.samples)
+                                else:
+                                    back_step = preview_engine.accept_chunk(
+                                        back_art.samples
+                                    )
+                                    text = back_step.text
+                                if text:
+                                    self._last_pass1_text = text
+                            finally:
+                                self._recorder.discard(back_art)
+                if self._pass1_speaker_blocked:
+                    display_text = self._pass1_frozen_prefix
+                else:
+                    display_text = f"{self._pass1_frozen_prefix}{text}"
             self._segment_store.set_active_preview(
                 self._two_pass_session_id, display_text
             )
@@ -1394,7 +1439,11 @@ class VoiceSession:
             tail = self._recorder.read_range(self._pass1_cursor, end_frame)
             try:
                 effective_tail = self._ingest_two_pass_delta(tail)
-                self._consume_two_pass_chunk(effective_tail)
+                pass1_tail = self._prepare_pass1_block(effective_tail)
+                self._consume_two_pass_chunk(
+                    pass1_tail,
+                    skip_speaker_gate=(pass1_tail is not effective_tail),
+                )
             finally:
                 self._recorder.discard(tail)
             self._pass1_cursor = end_frame
