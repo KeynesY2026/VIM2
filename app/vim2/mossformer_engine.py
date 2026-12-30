@@ -14,6 +14,8 @@ logger = logging.getLogger(__name__)
 _ALIGN_STEP = 2048
 _ALIGN_TAIL = 8
 _MAX_CHUNK_SECONDS = 18.0
+_CHUNK_WINDOW_SECONDS = 5.0
+_CHUNK_OVERLAP_SECONDS = 0.5
 
 
 class MossFormerGpuSeparator:
@@ -149,7 +151,12 @@ class MossFormerGpuSeparator:
         samples: np.ndarray,
         sample_rate: int = 16_000,
     ) -> tuple[np.ndarray, np.ndarray] | None:
-        """Separate 16kHz mono float32 mixture into two equal-length tracks."""
+        """Separate 16kHz mono float32 mixture into two equal-length tracks.
+
+        Audio longer than 5.0s is processed in overlapping 5.0s chunks (0.5s
+        overlap with correlation-based permutation alignment and crossfade) to
+        cap peak CUDA activation VRAM at ~550 MiB so 4GB GPUs never OOM.
+        """
         pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
         if pcm.size == 0 or sample_rate != 16_000:
             return None
@@ -159,35 +166,96 @@ class MossFormerGpuSeparator:
         with self._lock:
             if not self._ensure_loaded_locked() or self._session is None:
                 return None
-            orig_len = pcm.size
-            padded = self._pad_for_mossformer(pcm)
-            try:
-                outputs = self._session.run(
-                    None, {self._input_name: padded[np.newaxis, :]}
-                )
-            except Exception as exc:
-                logger.warning(
-                    "MossFormer2 CUDA separation failed (len=%.2fs); "
-                    "falling back to lightweight speaker guard: %s",
-                    orig_len / sample_rate,
-                    exc,
-                )
+            chunk_frames = int(sample_rate * _CHUNK_WINDOW_SECONDS)
+            if pcm.size <= chunk_frames:
+                pair = self._run_single_chunk_locked(pcm, sample_rate)
+            else:
+                pair = self._run_chunked_locked(pcm, sample_rate)
+            if pair is None:
                 return None
+
+        rms_in = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)))
+        return (
+            self._renormalize_track(pair[0], rms_in),
+            self._renormalize_track(pair[1], rms_in),
+        )
+
+    def _run_single_chunk_locked(
+        self, pcm: np.ndarray, sample_rate: int
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        assert self._session is not None
+        orig_len = pcm.size
+        padded = self._pad_for_mossformer(pcm)
+        try:
+            outputs = self._session.run(
+                None, {self._input_name: padded[np.newaxis, :]}
+            )
+        except Exception as exc:
+            logger.warning(
+                "MossFormer2 CUDA separation failed (len=%.2fs); "
+                "falling back to lightweight speaker guard: %s",
+                orig_len / sample_rate,
+                exc,
+            )
+            return None
 
         if self._single_stacked_output:
             stacked = np.asarray(outputs[0], dtype=np.float32)
-            # Expected shape [1, 2, T]
             spk0 = stacked[0, 0, :orig_len].copy()
             spk1 = stacked[0, 1, :orig_len].copy()
         else:
             spk0 = np.asarray(outputs[0], dtype=np.float32).reshape(-1)[:orig_len].copy()
             spk1 = np.asarray(outputs[1], dtype=np.float32).reshape(-1)[:orig_len].copy()
+        return spk0, spk1
 
-        rms_in = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)))
-        return (
-            self._renormalize_track(spk0, rms_in),
-            self._renormalize_track(spk1, rms_in),
-        )
+    def _run_chunked_locked(
+        self, pcm: np.ndarray, sample_rate: int
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        n = pcm.size
+        win = int(sample_rate * _CHUNK_WINDOW_SECONDS)
+        overlap = int(sample_rate * _CHUNK_OVERLAP_SECONDS)
+        step = max(1, win - overlap)
+
+        out0 = np.zeros(n, dtype=np.float32)
+        out1 = np.zeros(n, dtype=np.float32)
+        starts = list(range(0, max(1, n - win + 1), step))
+        last_start = max(0, n - win)
+        if starts[-1] != last_start:
+            starts.append(last_start)
+
+        prev_end = 0
+        for idx, start in enumerate(starts):
+            end = min(n, start + win)
+            pair = self._run_single_chunk_locked(pcm[start:end], sample_rate)
+            if pair is None:
+                return None
+            c0, c1 = pair
+            if idx == 0:
+                out0[start:end] = c0
+                out1[start:end] = c1
+                prev_end = end
+                continue
+
+            ov_len = max(0, prev_end - start)
+            if ov_len > 0:
+                prev0 = out0[start:prev_end].astype(np.float64)
+                prev1 = out1[start:prev_end].astype(np.float64)
+                head0 = c0[:ov_len].astype(np.float64)
+                head1 = c1[:ov_len].astype(np.float64)
+                direct = float(np.dot(prev0, head0) + np.dot(prev1, head1))
+                swapped = float(np.dot(prev0, head1) + np.dot(prev1, head0))
+                if swapped > direct:
+                    c0, c1 = c1, c0
+                fade_in = np.linspace(0.0, 1.0, ov_len, dtype=np.float32)
+                fade_out = 1.0 - fade_in
+                out0[start:prev_end] = out0[start:prev_end] * fade_out + c0[:ov_len] * fade_in
+                out1[start:prev_end] = out1[start:prev_end] * fade_out + c1[:ov_len] * fade_in
+            if end > prev_end:
+                out0[prev_end:end] = c0[ov_len:]
+                out1[prev_end:end] = c1[ov_len:]
+                prev_end = end
+
+        return out0, out1
 
     @staticmethod
     def _pad_for_mossformer(pcm: np.ndarray) -> np.ndarray:

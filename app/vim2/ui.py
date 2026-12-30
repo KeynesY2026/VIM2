@@ -494,6 +494,9 @@ class DesktopView:
         self._polish_gpu_availability_provider: (
             Callable[[], bool] | None
         ) = None
+        self._polish_model_availability_provider: (
+            Callable[[PolishModelId], bool] | None
+        ) = None
         self._rendered_polish_device = DEFAULT_POLISH_DEVICE
         self._rendered_polish_model = DEFAULT_POLISH_MODEL
         self._model_action_group = QActionGroup(self.model_menu)
@@ -513,12 +516,16 @@ class DesktopView:
         self._polish_action_group = QActionGroup(self.polish_menu)
         self._polish_action_group.setExclusive(True)
         self.polish_off_action = QAction("关闭", self.polish_menu)
-        self.polish_cpu_action = QAction("CPU", self.polish_menu)
-        self.polish_gpu_action = QAction("GPU", self.polish_menu)
+        self.polish_cpu_action = QAction("CPU · Qwen3-1.7B", self.polish_menu)
+        self.polish_gpu_action = QAction("GPU · Qwen3-1.7B", self.polish_menu)
+        self.polish_cpu_4b_action = QAction("CPU · Qwen3-4B", self.polish_menu)
+        self.polish_gpu_4b_action = QAction("GPU · Qwen3-4B", self.polish_menu)
         for action in (
             self.polish_off_action,
             self.polish_cpu_action,
             self.polish_gpu_action,
+            self.polish_cpu_4b_action,
+            self.polish_gpu_4b_action,
         ):
             action.setCheckable(True)
             self._polish_action_group.addAction(action)
@@ -573,6 +580,8 @@ class DesktopView:
         self.polish_menu.addAction(self.polish_off_action)
         self.polish_menu.addAction(self.polish_cpu_action)
         self.polish_menu.addAction(self.polish_gpu_action)
+        self.polish_menu.addAction(self.polish_cpu_4b_action)
+        self.polish_menu.addAction(self.polish_gpu_4b_action)
         self.menu.addSeparator()
         self.menu.addMenu(self.public_place_menu)
         self.menu.addSeparator()
@@ -636,10 +645,32 @@ class DesktopView:
             lambda: controller.set_polish_device(PolishDevice.OFF)
         )
         self.polish_cpu_action.triggered.connect(
-            lambda: controller.set_polish_device(PolishDevice.CPU)
+            lambda: getattr(
+                controller,
+                "set_polish_option",
+                lambda dev, _mid: controller.set_polish_device(dev),
+            )(PolishDevice.CPU, PolishModelId.QWEN3_1_7B)
         )
         self.polish_gpu_action.triggered.connect(
-            lambda: controller.set_polish_device(PolishDevice.GPU)
+            lambda: getattr(
+                controller,
+                "set_polish_option",
+                lambda dev, _mid: controller.set_polish_device(dev),
+            )(PolishDevice.GPU, PolishModelId.QWEN3_1_7B)
+        )
+        self.polish_cpu_4b_action.triggered.connect(
+            lambda: getattr(
+                controller,
+                "set_polish_option",
+                lambda dev, _mid: controller.set_polish_device(dev),
+            )(PolishDevice.CPU, PolishModelId.QWEN3_4B)
+        )
+        self.polish_gpu_4b_action.triggered.connect(
+            lambda: getattr(
+                controller,
+                "set_polish_option",
+                lambda dev, _mid: controller.set_polish_device(dev),
+            )(PolishDevice.GPU, PolishModelId.QWEN3_4B)
         )
         self.public_place_off_action.triggered.connect(
             lambda: getattr(
@@ -703,8 +734,12 @@ class DesktopView:
     def bind_polish_availability(
         self,
         provider: Callable[[], bool],
+        *,
+        model_provider: Callable[[PolishModelId], bool] | None = None,
     ) -> None:
         self._polish_gpu_availability_provider = provider
+        if model_provider is not None:
+            self._polish_model_availability_provider = model_provider
         self.menu.aboutToShow.connect(self._refresh_polish_menu)
 
     def _refresh_polish_menu(self) -> None:
@@ -726,6 +761,14 @@ class DesktopView:
             else True
         )
 
+        def _has_model(mid: PolishModelId) -> bool:
+            if self._polish_model_availability_provider is None:
+                return True
+            return bool(self._polish_model_availability_provider(mid))
+
+        has_1_7b = _has_model(PolishModelId.QWEN3_1_7B)
+        has_4b = _has_model(PolishModelId.QWEN3_4B)
+
         spec = POLISH_MODEL_SPECS[model_id]
         if device is PolishDevice.OFF:
             self.polish_menu.setTitle("文字润色：关闭")
@@ -743,14 +786,49 @@ class DesktopView:
             and self._busy_label is None
         )
         self.polish_off_action.setChecked(device is PolishDevice.OFF)
-        self.polish_cpu_action.setChecked(device is PolishDevice.CPU)
-        self.polish_gpu_action.setChecked(device is PolishDevice.GPU)
-        self.polish_off_action.setEnabled(can_switch)
-        self.polish_cpu_action.setEnabled(can_switch)
-        self.polish_gpu_action.setText(
-            "GPU" if gpu_available else "GPU（未检测到 CUDA）"
+        self.polish_cpu_action.setChecked(
+            device is PolishDevice.CPU and model_id is PolishModelId.QWEN3_1_7B
         )
-        self.polish_gpu_action.setEnabled(can_switch and gpu_available)
+        self.polish_gpu_action.setChecked(
+            device is PolishDevice.GPU and model_id is PolishModelId.QWEN3_1_7B
+        )
+        self.polish_cpu_4b_action.setChecked(
+            device is PolishDevice.CPU and model_id is PolishModelId.QWEN3_4B
+        )
+        self.polish_gpu_4b_action.setChecked(
+            device is PolishDevice.GPU and model_id is PolishModelId.QWEN3_4B
+        )
+        self.polish_off_action.setEnabled(can_switch)
+
+        self.polish_cpu_action.setText(
+            "CPU · Qwen3-1.7B" if has_1_7b else "CPU · Qwen3-1.7B（未下载模型）"
+        )
+        self.polish_cpu_action.setEnabled(can_switch and has_1_7b)
+
+        if not gpu_available:
+            self.polish_gpu_action.setText("GPU · Qwen3-1.7B（未检测到 CUDA）")
+        elif not has_1_7b:
+            self.polish_gpu_action.setText("GPU · Qwen3-1.7B（未下载模型）")
+        else:
+            self.polish_gpu_action.setText("GPU · Qwen3-1.7B")
+        self.polish_gpu_action.setEnabled(
+            can_switch and gpu_available and has_1_7b
+        )
+
+        self.polish_cpu_4b_action.setText(
+            "CPU · Qwen3-4B" if has_4b else "CPU · Qwen3-4B（未下载模型）"
+        )
+        self.polish_cpu_4b_action.setEnabled(can_switch and has_4b)
+
+        if not gpu_available:
+            self.polish_gpu_4b_action.setText("GPU · Qwen3-4B（未检测到 CUDA）")
+        elif not has_4b:
+            self.polish_gpu_4b_action.setText("GPU · Qwen3-4B（未下载模型）")
+        else:
+            self.polish_gpu_4b_action.setText("GPU · Qwen3-4B")
+        self.polish_gpu_4b_action.setEnabled(
+            can_switch and gpu_available and has_4b
+        )
 
     def show_polish_loading(
         self,

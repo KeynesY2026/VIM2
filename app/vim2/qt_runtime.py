@@ -41,6 +41,7 @@ from vim2.polish import (
     LlamaServerManager,
     LocalLlmPolisher,
     has_llama_cuda_backend,
+    resolve_polish_model_path,
 )
 from vim2.postprocessing import create_text_postprocessor
 from vim2.preflight import PreflightChecker
@@ -514,7 +515,10 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
     )
     view.bind_microphones(recorder)
     view.bind_polish_availability(
-        lambda: has_llama_cuda_backend(paths)
+        lambda: has_llama_cuda_backend(paths),
+        model_provider=lambda mid: resolve_polish_model_path(
+            paths, mid
+        ).is_file(),
     )
     view.render_public_place_level(
         initial_level,

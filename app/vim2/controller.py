@@ -645,20 +645,33 @@ class AppController:
         self._view.show_error(f"模型切换失败：{error}")
 
     def set_polish_device(self, device: PolishDevice) -> None:
+        self.set_polish_option(device, self.polish_model)
+
+    def set_polish_option(
+        self, device: PolishDevice, model_id: PolishModelId
+    ) -> None:
         if (
             self._shutting_down
             or self.state is not AppState.READY
             or self._operation_busy
-            or device is self.polish_device
+            or (
+                device is self.polish_device
+                and (device is PolishDevice.OFF or model_id is self.polish_model)
+            )
         ):
+            self._render_polish()
             return
         if self._polish_server is None:
-            self._settings = replace(self._settings, polish_device=device)
+            self._settings = replace(
+                self._settings,
+                polish_device=device,
+                polish_model=model_id,
+            )
             self._save_polish_settings()
             self._render_polish()
             return
         self._apply_polish_configuration(
-            device, self.polish_model, persist=True, startup=False
+            device, model_id, persist=True, startup=False
         )
 
     def _apply_polish_configuration(

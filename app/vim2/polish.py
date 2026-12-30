@@ -33,6 +33,7 @@ class PolishDevice(StrEnum):
 
 class PolishModelId(StrEnum):
     QWEN3_1_7B = "qwen3-1.7b-q4"
+    QWEN3_4B = "qwen3-4b-q4"
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +60,12 @@ POLISH_MODEL_SPECS: dict[PolishModelId, PolishModelSpec] = {
         display_name="Qwen3-1.7B",
         filename="Qwen3-1.7B-Q4_K_M.gguf",
         gpu_layers_4gb=22,
+    ),
+    PolishModelId.QWEN3_4B: PolishModelSpec(
+        model_id=PolishModelId.QWEN3_4B,
+        display_name="Qwen3-4B",
+        filename="Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        gpu_layers_4gb=16,
     ),
 }
 

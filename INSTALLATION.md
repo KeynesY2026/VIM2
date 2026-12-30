@@ -154,8 +154,10 @@ python -c "import urllib.request; urllib.request.urlretrieve('https://github.com
 
 ```powershell
 New-Item -ItemType Directory -Force .\.models\llm-polish | Out-Null
-# Qwen3-1.7B（约 1.06 GB；4GB 显存自动控制卸载层数）
+# Qwen3-1.7B（约 1.06 GB；4GB 专卡全开推荐，自动控制卸载层数）
 curl.exe -fL -o .\.models\llm-polish\Qwen3-1.7B-Q4_K_M.gguf "https://modelscope.cn/models/unsloth/Qwen3-1.7B-GGUF/resolve/master/Qwen3-1.7B-Q4_K_M.gguf"
+# 可选高画质版 Qwen3-4B-Instruct-2507（约 2.50 GB；6GB+ 显卡或 CPU 高质量润色推荐）
+curl.exe -fL -o .\.models\llm-polish\Qwen3-4B-Instruct-2507-Q4_K_M.gguf "https://modelscope.cn/models/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/master/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 ```
 
 （若使用 Hugging Face，可将上述地址替换为 `https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf`。）
