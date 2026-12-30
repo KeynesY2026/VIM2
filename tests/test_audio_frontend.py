@@ -47,18 +47,76 @@ def test_highpass_removes_dc_and_low_frequency_rumble() -> None:
 def test_loud_voice_gate_suppresses_loud_burst_but_keeps_whisper() -> None:
     proc = PublicPlaceAudioProcessor(
         denoiser_model_path=None,
-        config=PublicPlaceConfig(loud_rms_threshold=0.045),
+        config=PublicPlaceConfig(
+            loud_gate_enabled=True, loud_rms_threshold=0.045
+        ),
     )
     whisper = _sine(400.0, 0.012, 0.5)  # RMS ~0.0085 (whisper band)
     loud = _sine(400.0, 0.25, 0.5)  # RMS ~0.177 (loud interferer)
     out_whisper = proc.process(whisper)
     out_loud = proc.process(loud)
 
-    assert _rms(out_whisper[1600:]) > 0.03
+    assert _rms(out_whisper[1600:]) > 0.02
     assert _rms(out_loud[1600:]) < 0.01
     stats = proc.summary()
     assert stats.loud_gated_frames > 0
     assert stats.backend == "dsp_fallback"
+
+
+def test_high_gain_close_mic_speech_is_not_muted_or_pumped() -> None:
+    proc = PublicPlaceAudioProcessor(denoiser_model_path=None)
+    close_mic = _sine(400.0, 0.12, 0.5)  # RMS ~0.085 (e.g. Wireless Mic Rx)
+    out = proc.process(close_mic)
+    # Normal/close-mic speech must remain near 1.0x gain without self-muting
+    assert _rms(out[1600:]) > _rms(close_mic[1600:]) * 0.8
+    assert proc.summary().loud_gated_frames == 0
+
+
+def test_gtcrn_startup_delay_left_pads_zeros_without_comb_echo(
+    tmp_path: Path,
+) -> None:
+    model_file = tmp_path / "gtcrn_simple.onnx"
+    model_file.write_bytes(b"fake-onnx")
+
+    class _FakeConfig:
+        def __init__(self) -> None:
+            self.model = SimpleNamespace(
+                gtcrn=SimpleNamespace(model=""),
+                num_threads=1,
+                provider="cpu",
+            )
+
+    class _DelayedDenoiser:
+        frame_shift_in_samples = 256
+        sample_rate = 16_000
+
+        def __init__(self) -> None:
+            self._first = True
+
+        def run(self, samples, sr):
+            arr = np.asarray(samples, dtype=np.float32)
+            if self._first:
+                self._first = False
+                # Simulate 256-sample STFT startup lookahead
+                return SimpleNamespace(samples=arr[:-256] * 0.5, sample_rate=sr)
+            return SimpleNamespace(samples=arr * 0.5, sample_rate=sr)
+
+        def reset(self) -> None:
+            self._first = True
+
+    fake_sherpa = SimpleNamespace(
+        OnlineSpeechDenoiserConfig=_FakeConfig,
+        OnlineSpeechDenoiser=lambda cfg: _DelayedDenoiser(),
+    )
+    proc = PublicPlaceAudioProcessor(
+        denoiser_model_path=model_file,
+        sherpa_module=fake_sherpa,
+        config=PublicPlaceConfig(agc_enabled=False),
+    )
+    chunk0 = proc.process(np.ones(1024, dtype=np.float32) * 0.1)
+    assert chunk0.shape == (1024,)
+    # Leading 256 samples must be zero-padded startup latency, not dry tail mix
+    assert float(np.max(np.abs(chunk0[:256]))) == 0.0
 
 
 def test_whisper_agc_boosts_soft_speech_without_boosting_silence() -> None:

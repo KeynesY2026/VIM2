@@ -18,20 +18,21 @@ logger = logging.getLogger(__name__)
 class PublicPlaceConfig:
     highpass_hz: float = 100.0
     frame_ms: float = 20.0
-    loud_gate_enabled: bool = True
-    loud_rms_threshold: float = 0.025
+    loud_gate_enabled: bool = False
+    loud_rms_threshold: float = 0.045
     loud_attenuation_gain: float = 0.001
     loud_attack_ms: float = 5.0
     loud_hold_ms: float = 350.0
     loud_release_ms: float = 80.0
-    pre_denoise_gain: float = 2.5
-    denoise_wet_mix: float = 0.85
+    pre_denoise_gain: float = 1.0
+    denoise_wet_mix: float = 1.0
     agc_enabled: bool = True
     agc_noise_floor_rms: float = 0.0003
-    agc_target_rms: float = 0.06
-    agc_max_gain: float = 20.0
-    agc_attack_ms: float = 30.0
-    agc_release_ms: float = 200.0
+    agc_activate_below_rms: float = 0.015
+    agc_target_rms: float = 0.035
+    agc_max_gain: float = 15.0
+    agc_attack_ms: float = 250.0
+    agc_release_ms: float = 1200.0
     limiter_ceiling: float = 0.95
 
 
@@ -114,11 +115,13 @@ class PublicPlaceAudioProcessor:
         self._denoiser: Any | None = None
         self._backend = "dsp_fallback"
         self._denoiser_pending = np.empty(0, dtype=np.float32)
+        self._denoiser_started = False
         self._load_denoiser()
 
         self._gate_gain = 1.0
         self._gate_hold_remaining = 0
         self._agc_gain = 1.0
+        self._speech_env_rms = 0.0
         self._total_frames = 0
         self._loud_gated_frames = 0
         self._raw_rms_samples: list[float] = []
@@ -167,7 +170,9 @@ class PublicPlaceAudioProcessor:
         self._gate_gain = 1.0
         self._gate_hold_remaining = 0
         self._agc_gain = 1.0
+        self._speech_env_rms = 0.0
         self._denoiser_pending = np.empty(0, dtype=np.float32)
+        self._denoiser_started = False
         self._total_frames = 0
         self._loud_gated_frames = 0
         self._raw_rms_samples.clear()
@@ -259,7 +264,13 @@ class PublicPlaceAudioProcessor:
             return samples
         cfg = self._config
         n = samples.size
-        pre = np.tanh(samples * cfg.pre_denoise_gain).astype(np.float32)
+        pre = (
+            samples
+            if abs(cfg.pre_denoise_gain - 1.0) < 1e-6
+            else np.clip(samples * cfg.pre_denoise_gain, -0.95, 0.95).astype(
+                np.float32
+            )
+        )
         try:
             res = self._denoiser.run(pre, self._sample_rate)
             wet_chunk = np.asarray(res.samples, dtype=np.float32).reshape(-1)
@@ -271,9 +282,19 @@ class PublicPlaceAudioProcessor:
             self._denoiser = None
             self._backend = "dsp_fallback"
             self._denoiser_pending = np.empty(0, dtype=np.float32)
+            self._denoiser_started = False
             return samples
 
-        # Keep strict 1:1 sample alignment even if online denoiser buffers partial hop frames.
+        # OnlineSpeechDenoiser buffers an initial STFT lookahead (e.g. 256 samples)
+        # on the first chunk; left-pad startup latency with zeros instead of mixing
+        # delayed wet output with undelayed dry input (which causes comb-filter echo).
+        if not self._denoiser_started:
+            self._denoiser_started = True
+            if wet_chunk.size < n:
+                wet_chunk = np.concatenate(
+                    (np.zeros(n - wet_chunk.size, dtype=np.float32), wet_chunk)
+                )
+
         if self._denoiser_pending.size:
             combined = np.concatenate((self._denoiser_pending, wet_chunk))
         else:
@@ -283,9 +304,8 @@ class PublicPlaceAudioProcessor:
             wet = combined[:n]
             self._denoiser_pending = combined[n:].copy()
         else:
-            pad_len = n - combined.size
             wet = np.concatenate(
-                (combined, pre[combined.size :] * (1.0 - cfg.denoise_wet_mix))
+                (combined, np.zeros(n - combined.size, dtype=np.float32))
             )
             self._denoiser_pending = np.empty(0, dtype=np.float32)
 
@@ -293,7 +313,11 @@ class PublicPlaceAudioProcessor:
             np.float32, copy=False
         )
         inv_pre = 1.0 / max(cfg.pre_denoise_gain, 1e-6)
-        mixed = (cfg.denoise_wet_mix * wet + (1.0 - cfg.denoise_wet_mix) * pre) * inv_pre
+        if cfg.denoise_wet_mix >= 0.999:
+            return (wet * inv_pre).astype(np.float32)
+        mixed = (
+            cfg.denoise_wet_mix * wet + (1.0 - cfg.denoise_wet_mix) * pre
+        ) * inv_pre
         return mixed.astype(np.float32)
 
     def _apply_whisper_agc(
@@ -308,7 +332,10 @@ class PublicPlaceAudioProcessor:
         frame_size = self._frame_size
         attack_alpha = self._smoothing_alpha(cfg.agc_attack_ms, cfg.frame_ms)
         release_alpha = self._smoothing_alpha(cfg.agc_release_ms, cfg.frame_ms)
+        env_attack = self._smoothing_alpha(80.0, cfg.frame_ms)
+        env_release = self._smoothing_alpha(800.0, cfg.frame_ms)
         gain = self._agc_gain
+        env = self._speech_env_rms
 
         for start in range(0, n, frame_size):
             end = min(n, start + frame_size)
@@ -316,10 +343,20 @@ class PublicPlaceAudioProcessor:
             rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2)))
             is_loud = bool(np.any(loud_mask[start:end]))
 
-            if is_loud or rms < cfg.agc_noise_floor_rms:
+            if not is_loud:
+                env_alpha = env_attack if rms > env else env_release
+                env = env + env_alpha * (rms - env)
+
+            # Only lift genuinely quiet whisper utterances; keep normal/close-mic
+            # speech flat at 1.0x to avoid pumping syllable valleys.
+            if (
+                is_loud
+                or env < cfg.agc_noise_floor_rms
+                or env >= cfg.agc_activate_below_rms
+            ):
                 target_gain = 1.0
             else:
-                desired = cfg.agc_target_rms / max(rms, 1e-6)
+                desired = cfg.agc_target_rms / max(env, 1e-6)
                 target_gain = min(cfg.agc_max_gain, max(1.0, desired))
 
             alpha = attack_alpha if target_gain > gain else release_alpha
@@ -329,6 +366,7 @@ class PublicPlaceAudioProcessor:
             gain = next_gain
 
         self._agc_gain = gain
+        self._speech_env_rms = env
         return out
 
     def _soft_limit(self, samples: np.ndarray) -> np.ndarray:
