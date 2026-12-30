@@ -778,19 +778,33 @@ class VoiceSession:
         for offset in range(0, delta.frame_count, subchunk_frames):
             sub = delta.samples[offset : offset + subchunk_frames]
             sub_start = delta.start_frame + offset
+            was_blocked = self._pass1_speaker_blocked
             if preview_engine is not None:
-                step = preview_engine.accept_chunk(sub)
-                text = step.text
-                is_speech = step.is_speech
-                is_endpoint = step.is_endpoint
-                if text and len(text) > len(self._last_pass1_text):
-                    sub_rms = float((sub.astype("float64") ** 2).mean() ** 0.5)
-                    if sub_rms >= 0.0012:
-                        # Pass-1 streaming text growth on non-silent audio is a direct
-                        # speech signal even if VAD missed quiet speech.
-                        is_speech = True
-                if text:
-                    self._last_pass1_text = text
+                # When Pass-1 speaker gate has identified a bystander, feed silence
+                # to Zipformer so bystander words do not accumulate in preview/logs,
+                # while keeping real audio energy for VAD segmentation.
+                if was_blocked:
+                    detect_fn = getattr(preview_engine, "_detect_speech", None)
+                    if callable(detect_fn):
+                        is_speech = bool(detect_fn(sub))
+                    else:
+                        sub_rms = float((sub.astype("float64") ** 2).mean() ** 0.5)
+                        is_speech = sub_rms >= 0.002
+                    text = ""
+                    is_endpoint = False
+                else:
+                    step = preview_engine.accept_chunk(sub)
+                    text = step.text
+                    is_speech = step.is_speech
+                    is_endpoint = step.is_endpoint
+                    if text and len(text) > len(self._last_pass1_text):
+                        sub_rms = float((sub.astype("float64") ** 2).mean() ** 0.5)
+                        if sub_rms >= 0.0012:
+                            # Pass-1 streaming text growth on non-silent audio is a direct
+                            # speech signal even if VAD missed quiet speech.
+                            is_speech = True
+                    if text:
+                        self._last_pass1_text = text
             else:
                 rms = float((sub.astype("float64") ** 2).mean() ** 0.5)
                 text = ""
@@ -801,6 +815,13 @@ class VoiceSession:
                 sample_rate=delta.sample_rate,
                 is_speech=is_speech,
             )
+            if (
+                not was_blocked
+                and self._pass1_speaker_blocked
+                and preview_engine is not None
+            ):
+                preview_engine.reset_utterance()
+                self._last_pass1_text = ""
             display_text = "" if self._pass1_speaker_blocked else text
             self._segment_store.set_active_preview(
                 self._two_pass_session_id, display_text
@@ -905,29 +926,62 @@ class VoiceSession:
 
             speaker_note = ""
             if self._public_place_mode and self._speaker_guard is not None:
-                check = self._speaker_guard.verify_segment(
-                    audio.samples, audio.sample_rate
+                mask_fn = getattr(
+                    self._speaker_guard, "mask_non_primary_audio", None
                 )
-                sim_val = (
-                    f"{check.similarity:.3f}"
-                    if check.similarity is not None
-                    else "n/a"
-                )
-                speaker_note = f" speaker={check.source}({sim_val})"
-                if not check.accepted:
-                    logging.getLogger(__name__).info(
-                        "Two-pass segment rejected by speaker guard: id=%d dur=%.2fs "
-                        "sim=%s source=%s | pass1=%r",
-                        item.key.segment_id,
-                        audio.duration_seconds,
-                        sim_val,
-                        check.source,
-                        item.preview_text,
+                if callable(mask_fn):
+                    masked = mask_fn(audio.samples, audio.sample_rate)
+                    sim_val = (
+                        f"{masked.similarity:.3f}"
+                        if masked.similarity is not None
+                        else "n/a"
                     )
-                    self._recorder.discard(audio)
-                    if self._segment_store.mark_finalized(item.key, ""):
-                        self._release_safe_pcm()
-                    continue
+                    speaker_note = (
+                        f" speaker={masked.source}({sim_val},kept={masked.kept_ratio:.0%})"
+                    )
+                    if not masked.accepted:
+                        logging.getLogger(__name__).info(
+                            "Two-pass segment rejected by speaker guard: id=%d dur=%.2fs "
+                            "sim=%s source=%s",
+                            item.key.segment_id,
+                            audio.duration_seconds,
+                            sim_val,
+                            masked.source,
+                        )
+                        self._recorder.discard(audio)
+                        if self._segment_store.mark_finalized(item.key, ""):
+                            self._release_safe_pcm()
+                        continue
+                    if masked.kept_ratio < 0.999:
+                        audio = AudioArtifact(
+                            masked.samples,
+                            audio.sample_rate,
+                            audio.warnings,
+                            start_frame=audio.start_frame,
+                        )
+                else:
+                    check = self._speaker_guard.verify_segment(
+                        audio.samples, audio.sample_rate
+                    )
+                    sim_val = (
+                        f"{check.similarity:.3f}"
+                        if check.similarity is not None
+                        else "n/a"
+                    )
+                    speaker_note = f" speaker={check.source}({sim_val})"
+                    if not check.accepted:
+                        logging.getLogger(__name__).info(
+                            "Two-pass segment rejected by speaker guard: id=%d dur=%.2fs "
+                            "sim=%s source=%s",
+                            item.key.segment_id,
+                            audio.duration_seconds,
+                            sim_val,
+                            check.source,
+                        )
+                        self._recorder.discard(audio)
+                        if self._segment_store.mark_finalized(item.key, ""):
+                            self._release_safe_pcm()
+                        continue
 
             t_refine = monotonic()
             try:

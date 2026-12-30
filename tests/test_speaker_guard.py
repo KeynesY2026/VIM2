@@ -139,3 +139,35 @@ def test_speaker_guard_disables_gracefully_when_model_missing(tmp_path: Path) ->
     assert res.source == "disabled"
     with pytest.raises(RuntimeError):
         guard.enroll(np.ones(16_000, dtype=np.float32), 16_000)
+
+
+def test_mask_non_primary_audio_silences_bystander_prefix_in_mixed_segment(
+    tmp_path: Path,
+) -> None:
+    model_file = tmp_path / "speaker.onnx"
+    model_file.write_bytes(b"fake")
+    fake_sherpa = _fake_sherpa_with_mapping(
+        lambda wav: [1.0, 0.0] if float(np.mean(wav)) >= 0 else [0.0, 1.0]
+    )
+    guard = SpeakerGuard(
+        model_path=model_file,
+        similarity_threshold=0.35,
+        sherpa_module=fake_sherpa,
+    )
+    guard.enroll(np.full(16_000 * 2, 0.05, dtype=np.float32), 16_000)
+
+    # 3s bystander (-0.05) immediately followed by 3s primary (+0.05) with zero pause
+    mixed = np.concatenate(
+        [
+            np.full(16_000 * 3, -0.05, dtype=np.float32),
+            np.full(16_000 * 3, 0.05, dtype=np.float32),
+        ]
+    )
+    res = guard.mask_non_primary_audio(mixed, 16_000)
+    assert res.accepted is True
+    assert res.source == "enrolled_masked"
+    assert 0.35 <= res.kept_ratio <= 0.70
+    # First 2s of bystander prefix must be silenced to ~0, last 2s of primary kept
+    assert float(np.max(np.abs(res.samples[: 16_000 * 2]))) < 1e-4
+    assert float(np.mean(res.samples[-16_000 * 2 :])) > 0.045
+

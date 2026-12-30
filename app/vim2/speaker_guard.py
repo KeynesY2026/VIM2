@@ -37,6 +37,15 @@ class SpeakerCheckResult:
     source: str
 
 
+@dataclass(frozen=True, slots=True)
+class SpeakerMaskResult:
+    samples: np.ndarray
+    accepted: bool
+    kept_ratio: float
+    similarity: float | None
+    source: str
+
+
 class SpeakerProfileStore:
     """Atomic JSON persistence for the enrolled primary speaker voiceprint & mic levels."""
 
@@ -272,6 +281,106 @@ class SpeakerGuard:
             accepted=accepted,
             similarity=sim,
             source="session_match" if accepted else "session_rejected",
+        )
+
+    def mask_non_primary_audio(
+        self,
+        samples: np.ndarray,
+        sample_rate: int = 16_000,
+        *,
+        window_seconds: float = 1.2,
+        hop_seconds: float = 0.6,
+    ) -> SpeakerMaskResult:
+        """Mask out non-primary-speaker windows inside a longer mixed segment.
+
+        When a bystander speaks continuously right before or after the primary
+        speaker without a VAD pause, whole-segment verification can be pulled
+        above threshold by the primary speaker's portion. Scoring overlapping
+        sub-windows and zeroing rejected regions removes bystander speech even
+        inside merged multi-second segments.
+        """
+        pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if self._extractor is None or pcm.size == 0:
+            return SpeakerMaskResult(pcm, True, 1.0, None, "disabled")
+
+        duration = pcm.size / max(1, sample_rate)
+        if duration < 1.8:
+            check = self.verify_segment(pcm, sample_rate)
+            if not check.accepted:
+                return SpeakerMaskResult(
+                    np.zeros_like(pcm), False, 0.0, check.similarity, check.source
+                )
+            return SpeakerMaskResult(pcm, True, 1.0, check.similarity, check.source)
+
+        # Ensure an anchor exists (enrolled profile or session anchor).
+        ref_vec = self._enrolled_vec if self._enrolled_vec is not None else self._session_anchor
+        if ref_vec is None:
+            check = self.verify_segment(pcm, sample_rate)
+            if not check.accepted:
+                return SpeakerMaskResult(
+                    np.zeros_like(pcm), False, 0.0, check.similarity, check.source
+                )
+            return SpeakerMaskResult(pcm, True, 1.0, check.similarity, check.source)
+
+        source_prefix = "enrolled" if self._enrolled_vec is not None else "session"
+        win_frames = max(1, int(sample_rate * window_seconds))
+        hop_frames = max(1, int(sample_rate * hop_seconds))
+
+        keep_votes = np.zeros(pcm.size, dtype=np.float32)
+        total_votes = np.zeros(pcm.size, dtype=np.float32)
+        kept_sims: list[float] = []
+        all_sims: list[float] = []
+
+        starts = list(range(0, max(1, pcm.size - win_frames + 1), hop_frames))
+        last_start = max(0, pcm.size - win_frames)
+        if starts[-1] != last_start:
+            starts.append(last_start)
+
+        for start in starts:
+            end = min(pcm.size, start + win_frames)
+            seg = pcm[start:end]
+            rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2)))
+            total_votes[start:end] += 1.0
+            if rms < 1e-4:
+                continue
+            vec = self._extract_embedding(seg, sample_rate)
+            if vec is None:
+                continue
+            sim = self._cosine_similarity(ref_vec, vec)
+            all_sims.append(sim)
+            if sim >= self._similarity_threshold:
+                keep_votes[start:end] += 1.0
+                kept_sims.append(sim)
+
+        if not all_sims:
+            return SpeakerMaskResult(pcm, True, 1.0, None, "unextractable")
+
+        if not kept_sims:
+            max_sim = max(all_sims)
+            return SpeakerMaskResult(
+                np.zeros_like(pcm),
+                False,
+                0.0,
+                max_sim,
+                f"{source_prefix}_rejected",
+            )
+
+        raw_mask = (keep_votes > 0.0).astype(np.float32)
+        kept_ratio = float(np.mean(raw_mask))
+        mean_kept_sim = float(np.mean(kept_sims))
+
+        if kept_ratio >= 0.999:
+            return SpeakerMaskResult(
+                pcm, True, 1.0, mean_kept_sim, f"{source_prefix}_match"
+            )
+
+        # Smooth mask transitions over ~40ms to avoid clicks at mute boundaries.
+        fade = max(1, int(sample_rate * 0.04))
+        kernel = np.ones(fade, dtype=np.float32) / float(fade)
+        smooth_mask = np.convolve(raw_mask, kernel, mode="same").astype(np.float32)
+        filtered = (pcm * smooth_mask).astype(np.float32)
+        return SpeakerMaskResult(
+            filtered, True, kept_ratio, mean_kept_sim, f"{source_prefix}_masked"
         )
 
     def _extract_embedding(
