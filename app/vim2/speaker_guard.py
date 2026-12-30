@@ -372,7 +372,17 @@ class SpeakerGuard:
         ).astype(np.float32)
         if float(np.sum(raw_mask)) == 0.0:
             raw_mask = (keep_votes > 0.0).astype(np.float32)
-        kept_ratio = float(np.mean(raw_mask))
+        kept_samples = float(np.sum(raw_mask))
+        kept_seconds = kept_samples / max(1, sample_rate)
+        if kept_seconds < 0.35:
+            return SpeakerMaskResult(
+                np.zeros_like(pcm),
+                False,
+                0.0,
+                max(all_sims),
+                f"{source_prefix}_rejected",
+            )
+        kept_ratio = kept_samples / pcm.size
         mean_kept_sim = float(np.mean(kept_sims))
 
         if kept_ratio >= 0.999:

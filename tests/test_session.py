@@ -1415,6 +1415,7 @@ def test_voice_session_pass1_preview_suppresses_bystander_text_in_public_place_m
 
     class _RejectingGuard:
         is_available = True
+        has_enrolled_profile = True
 
         def reset_session(self) -> None:
             pass

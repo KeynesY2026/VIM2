@@ -138,6 +138,7 @@ class VoiceSession:
         self._two_pass_session_id = 0
         self._pass1_cursor = 0
         self._pass1_speaker_blocked = False
+        self._pass1_speaker_reject_streak = 0
         self._pass1_last_speaker_check_frame = 0
         self._two_pass_queue: queue.Queue[SegmentRecord | None] | None = None
         self._two_pass_worker: threading.Thread | None = None
@@ -704,6 +705,7 @@ class VoiceSession:
             and self._speaker_guard is not None
             and getattr(self._speaker_guard, "has_enrolled_profile", False)
         )
+        self._pass1_speaker_reject_streak = 0
         self._pass1_last_speaker_check_frame = 0
         self._two_pass_session_id = self._segment_store.start_session()
         self._processed_buffer.reset()
@@ -826,6 +828,32 @@ class VoiceSession:
             ):
                 preview_engine.reset_utterance()
                 self._last_pass1_text = ""
+            elif (
+                was_blocked
+                and not self._pass1_speaker_blocked
+                and preview_engine is not None
+            ):
+                # Back-feed the opening ~0.8s that was held during initial verification
+                # so Pass-1 ref text does not miss the first words of the sentence.
+                active_start = self._segmenter.active_start_frame
+                cur_end = sub_start + len(sub)
+                back_start = max(
+                    active_start if active_start is not None else 0,
+                    cur_end - int(delta.sample_rate * 0.8),
+                )
+                if cur_end > back_start:
+                    try:
+                        back_art = self._read_two_pass_range(back_start, cur_end)
+                    except (RuntimeError, ValueError):
+                        back_art = None
+                    if back_art is not None and back_art.frame_count > 0:
+                        try:
+                            back_step = preview_engine.accept_chunk(back_art.samples)
+                            text = back_step.text
+                            if text:
+                                self._last_pass1_text = text
+                        finally:
+                            self._recorder.discard(back_art)
             display_text = "" if self._pass1_speaker_blocked else text
             self._segment_store.set_active_preview(
                 self._two_pass_session_id, display_text
@@ -844,6 +872,7 @@ class VoiceSession:
                     and self._speaker_guard is not None
                     and getattr(self._speaker_guard, "has_enrolled_profile", False)
                 )
+                self._pass1_speaker_reject_streak = 0
                 self._pass1_last_speaker_check_frame = span.end_frame
                 if preview_engine is not None:
                     preview_engine.reset_utterance()
@@ -896,7 +925,15 @@ class VoiceSession:
             )
         finally:
             self._recorder.discard(window)
-        self._pass1_speaker_blocked = not check.accepted
+        if check.accepted:
+            self._pass1_speaker_reject_streak = 0
+            self._pass1_speaker_blocked = False
+        else:
+            self._pass1_speaker_reject_streak += 1
+            # Require 2 consecutive rejections (~1.0s) before wiping an active
+            # primary-speaker preview, so brief mid-sentence breaths never clear ref.
+            if self._pass1_speaker_blocked or self._pass1_speaker_reject_streak >= 2:
+                self._pass1_speaker_blocked = True
 
     def _enqueue_two_pass_span(self, span) -> None:
         if self._two_pass_queue is None:
