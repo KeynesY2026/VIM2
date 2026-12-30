@@ -334,13 +334,60 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
     shutdown_event = threading.Event()
 
     def _enroll_speaker_sample() -> object:
+        import numpy as np
+
         if shutdown_event.is_set():
             raise TranscriptionCancelled("Speaker enrollment cancelled on shutdown")
         recorder.start()
         try:
-            if shutdown_event.wait(5.0):
-                recorder.cancel()
-                raise TranscriptionCancelled("Speaker enrollment cancelled on shutdown")
+            # Speech-driven capture: wait until >= 2.5s of active speech has been
+            # spoken, then wait for 1.0s of natural trailing silence (hard cap 15s).
+            min_speech_s = 2.5
+            finish_silence_s = 1.0
+            max_total_s = 15.0
+            poll_s = 0.20
+            started_at = time.monotonic()
+            active_speech_s = 0.0
+            trailing_silence_s = 0.0
+            last_checked_frame = 0
+
+            while True:
+                if shutdown_event.wait(poll_s):
+                    recorder.cancel()
+                    raise TranscriptionCancelled(
+                        "Speaker enrollment cancelled on shutdown"
+                    )
+                elapsed = time.monotonic() - started_at
+                end_frame = recorder.captured_frames
+                if end_frame > last_checked_frame:
+                    delta = recorder.read_range(last_checked_frame, end_frame)
+                    last_checked_frame = end_frame
+                    try:
+                        win = max(1, int(delta.sample_rate * 0.05))
+                        n_win = delta.frame_count // win
+                        if n_win > 0:
+                            frames = delta.samples[: n_win * win].reshape(n_win, win)
+                            rms_vals = np.sqrt(
+                                np.mean(frames.astype(np.float64) ** 2, axis=1)
+                            )
+                            speech_mask = rms_vals >= 0.0025
+                            active_speech_s += float(np.sum(speech_mask)) * 0.05
+                            for is_sp in speech_mask:
+                                if is_sp:
+                                    trailing_silence_s = 0.0
+                                else:
+                                    trailing_silence_s += 0.05
+                    finally:
+                        recorder.discard(delta)
+
+                if (
+                    active_speech_s >= min_speech_s
+                    and trailing_silence_s >= finish_silence_s
+                ):
+                    break
+                if elapsed >= max_total_s:
+                    break
+
             artifact = recorder.stop()
         except Exception:
             try:

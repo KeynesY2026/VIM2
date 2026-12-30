@@ -848,7 +848,7 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
     )
     assert view.public_place_separation_action.isEnabled()
     assert view.public_place_separation_action.isChecked()
-    assert view.enroll_speaker_action.text() == "校准声纹（5秒）"
+    assert view.enroll_speaker_action.text() == "校准声纹"
     assert view.enroll_speaker_action.isEnabled()
     assert not view.clear_speaker_action.isEnabled()
 

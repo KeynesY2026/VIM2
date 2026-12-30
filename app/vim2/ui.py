@@ -520,7 +520,7 @@ class DesktopView:
             action.setEnabled(False)
             self._public_place_action_group.addAction(action)
         self.public_place_off_action.setChecked(True)
-        self.enroll_speaker_action = QAction("校准声纹（5秒）", self.public_place_menu)
+        self.enroll_speaker_action = QAction("校准声纹", self.public_place_menu)
         self.enroll_speaker_action.setEnabled(False)
         self.clear_speaker_action = QAction("清除声纹", self.public_place_menu)
         self.clear_speaker_action.setEnabled(False)
@@ -1073,7 +1073,7 @@ class DesktopView:
         elif enrolled:
             self.enroll_speaker_action.setText("重新校准声纹（已校准）")
         else:
-            self.enroll_speaker_action.setText("校准声纹（5秒）")
+            self.enroll_speaker_action.setText("校准声纹")
         self.enroll_speaker_action.setEnabled(can_enroll)
         self.clear_speaker_action.setEnabled(can_clear)
         self.public_place_voiceprint_action.setEnabled(
@@ -1087,7 +1087,7 @@ class DesktopView:
         self._polish_feedback_timer.stop()
         self._polish_feedback_pending = True
         self.overlay.set_message(
-            "请朗读（5秒）",
+            "请朗读（说完停顿1秒自动完成）",
             "今天天气不错，我正在校准语音输入，测试一二三四五",
             dot_color=QColor(220, 50, 50),
         )
