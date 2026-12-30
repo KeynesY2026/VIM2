@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from vim2.audio import AudioRecorder, InputDevice
+from vim2.config import PublicPlaceLevel
 from vim2.models import MODEL_SPECS, ModelId
 from vim2.polish import (
     DEFAULT_POLISH_DEVICE,
@@ -484,21 +485,40 @@ class DesktopView:
         self.polish_off_action.setChecked(True)
         self._microphone_action_group = QActionGroup(self.microphone_menu)
         self._microphone_action_group.setExclusive(True)
+        self._rendered_public_place_level = PublicPlaceLevel.OFF
         self._rendered_public_place_mode = False
+        self._rendered_separation_available = False
         self._rendered_debug_mode = False
         self._rendered_speaker_enrolled = False
         self._rendered_speaker_available = False
-        self.public_place_mode_action = QAction("公共场所模式")
-        self.public_place_mode_action.setCheckable(True)
-        self.public_place_mode_action.setChecked(False)
-        self.public_place_mode_action.setEnabled(False)
-        self.speaker_menu = QMenu("声线校准：未校准", self.menu)
-        self.enroll_speaker_action = QAction("校准声线", self.speaker_menu)
+        self.public_place_menu = QMenu("公共场所模式：关闭", self.menu)
+        self._public_place_action_group = QActionGroup(self.public_place_menu)
+        self._public_place_action_group.setExclusive(True)
+        self.public_place_off_action = QAction("关闭", self.public_place_menu)
+        self.public_place_denoise_action = QAction("仅降噪", self.public_place_menu)
+        self.public_place_voiceprint_action = QAction("声纹过滤", self.public_place_menu)
+        self.public_place_separation_action = QAction("强力分离（GPU）", self.public_place_menu)
+        for action in (
+            self.public_place_off_action,
+            self.public_place_denoise_action,
+            self.public_place_voiceprint_action,
+            self.public_place_separation_action,
+        ):
+            action.setCheckable(True)
+            action.setEnabled(False)
+            self._public_place_action_group.addAction(action)
+        self.public_place_off_action.setChecked(True)
+        self.enroll_speaker_action = QAction("校准声线", self.public_place_menu)
         self.enroll_speaker_action.setEnabled(False)
-        self.clear_speaker_action = QAction("清除声线", self.speaker_menu)
+        self.clear_speaker_action = QAction("清除声线", self.public_place_menu)
         self.clear_speaker_action.setEnabled(False)
-        self.speaker_menu.addAction(self.enroll_speaker_action)
-        self.speaker_menu.addAction(self.clear_speaker_action)
+        self.public_place_menu.addAction(self.public_place_off_action)
+        self.public_place_menu.addAction(self.public_place_denoise_action)
+        self.public_place_menu.addAction(self.public_place_voiceprint_action)
+        self.public_place_menu.addAction(self.public_place_separation_action)
+        self.public_place_menu.addSeparator()
+        self.public_place_menu.addAction(self.enroll_speaker_action)
+        self.public_place_menu.addAction(self.clear_speaker_action)
         self.debug_mode_action = QAction("调试模式")
         self.debug_mode_action.setCheckable(True)
         self.debug_mode_action.setChecked(False)
@@ -514,8 +534,7 @@ class DesktopView:
         self.polish_menu.addAction(self.polish_cpu_action)
         self.polish_menu.addAction(self.polish_gpu_action)
         self.menu.addSeparator()
-        self.menu.addAction(self.public_place_mode_action)
-        self.menu.addMenu(self.speaker_menu)
+        self.menu.addMenu(self.public_place_menu)
         self.menu.addSeparator()
         self.menu.addAction(self.open_hotwords_action)
         self.menu.addAction(self.reload_hotwords_action)
@@ -582,10 +601,25 @@ class DesktopView:
         self.polish_gpu_action.triggered.connect(
             lambda: controller.set_polish_device(PolishDevice.GPU)
         )
-        self.public_place_mode_action.triggered.connect(
-            lambda checked=False: getattr(
-                controller, "set_public_place_mode", lambda _v: None
-            )(bool(checked))
+        self.public_place_off_action.triggered.connect(
+            lambda: getattr(
+                controller, "set_public_place_level", lambda _v: None
+            )(PublicPlaceLevel.OFF)
+        )
+        self.public_place_denoise_action.triggered.connect(
+            lambda: getattr(
+                controller, "set_public_place_level", lambda _v: None
+            )(PublicPlaceLevel.DENOISE)
+        )
+        self.public_place_voiceprint_action.triggered.connect(
+            lambda: getattr(
+                controller, "set_public_place_level", lambda _v: None
+            )(PublicPlaceLevel.VOICEPRINT)
+        )
+        self.public_place_separation_action.triggered.connect(
+            lambda: getattr(
+                controller, "set_public_place_level", lambda _v: None
+            )(PublicPlaceLevel.SEPARATION)
         )
         self.enroll_speaker_action.triggered.connect(
             lambda: getattr(
@@ -842,13 +876,21 @@ class DesktopView:
             self.show_warning(f"无法切换麦克风：{exc}")
         self._render_microphones()
 
+    _PUBLIC_PLACE_LABELS: dict[PublicPlaceLevel, str] = {
+        PublicPlaceLevel.OFF: "关闭",
+        PublicPlaceLevel.DENOISE: "仅降噪",
+        PublicPlaceLevel.VOICEPRINT: "声纹过滤",
+        PublicPlaceLevel.SEPARATION: "强力分离",
+    }
+
     def _tooltip_for_state(self, state: AppState) -> str:
         if self._busy_label is not None and state is AppState.READY:
             base = f"VIM2 · {self._busy_label}"
         else:
             base = STATUS_TOOLTIPS[state]
-        if self._rendered_public_place_mode:
-            return f"{base} · 公共场所模式"
+        if self._rendered_public_place_level is not PublicPlaceLevel.OFF:
+            label = self._PUBLIC_PLACE_LABELS[self._rendered_public_place_level]
+            return f"{base} · 公共场所模式（{label}）"
         return base
 
     def set_busy(self, label: str | None) -> None:
@@ -877,7 +919,18 @@ class DesktopView:
             self.gpu_model_action.setChecked(
                 self._rendered_model is ModelId.GPU
             )
-        self.public_place_mode_action.setEnabled(can_configure)
+        self.public_place_menu.setEnabled(can_configure)
+        self.public_place_menu.menuAction().setEnabled(can_configure)
+        self.public_place_off_action.setEnabled(can_configure)
+        self.public_place_denoise_action.setEnabled(can_configure)
+        self.public_place_voiceprint_action.setEnabled(
+            can_configure and self._rendered_speaker_available
+        )
+        self.public_place_separation_action.setEnabled(
+            can_configure
+            and self._rendered_speaker_available
+            and self._rendered_separation_available
+        )
         self.debug_mode_action.setEnabled(can_configure)
         self.reload_hotwords_action.setEnabled(can_configure)
         self._microphone_selection_enabled = can_configure
@@ -888,39 +941,80 @@ class DesktopView:
             available=self._rendered_speaker_available,
         )
 
-    def render_public_place_mode(self, enabled: bool) -> None:
-        self._rendered_public_place_mode = bool(enabled)
-        self.public_place_mode_action.setChecked(
-            self._rendered_public_place_mode
+    def render_public_place_level(
+        self,
+        level: PublicPlaceLevel,
+        *,
+        separation_available: bool | None = None,
+    ) -> None:
+        self._rendered_public_place_level = level
+        self._rendered_public_place_mode = level is not PublicPlaceLevel.OFF
+        if separation_available is not None:
+            self._rendered_separation_available = bool(separation_available)
+        label = self._PUBLIC_PLACE_LABELS[level]
+        self.public_place_menu.setTitle(f"公共场所模式：{label}")
+        self.public_place_off_action.setChecked(level is PublicPlaceLevel.OFF)
+        self.public_place_denoise_action.setChecked(
+            level is PublicPlaceLevel.DENOISE
+        )
+        self.public_place_voiceprint_action.setChecked(
+            level is PublicPlaceLevel.VOICEPRINT
+        )
+        self.public_place_separation_action.setChecked(
+            level is PublicPlaceLevel.SEPARATION
+        )
+        self.public_place_separation_action.setText(
+            "强力分离（GPU）"
+            if self._rendered_separation_available
+            else "强力分离（仅 GPU 可用）"
         )
         self.overlay.set_public_place_mode(self._rendered_public_place_mode)
-        self.render_speaker_enrollment(
-            enrolled=self._rendered_speaker_enrolled,
-            available=self._rendered_speaker_available,
-        )
+        self._sync_interactive_controls()
         state = self._rendered_state or AppState.STARTING
         tooltip = self._tooltip_for_state(state)
         if tooltip != self._rendered_tooltip:
             self.tray.setToolTip(tooltip)
             self._rendered_tooltip = tooltip
 
-    def show_public_place_mode_feedback(self, enabled: bool) -> None:
+    def render_public_place_mode(self, enabled: bool) -> None:
+        self.render_public_place_level(
+            PublicPlaceLevel.VOICEPRINT if enabled else PublicPlaceLevel.OFF
+        )
+
+    def show_public_place_level_feedback(self, level: PublicPlaceLevel) -> None:
         self._polish_feedback_timer.stop()
         self._polish_feedback_pending = True
-        if enabled:
+        if level is PublicPlaceLevel.OFF:
             self.overlay.set_message(
-                "已开启公共场所模式",
-                "优先识别轻声",
+                "已关闭公共场所模式",
+                "已释放降噪与分离模型",
+                dot_color=QColor(60, 180, 75),
+            )
+        elif level is PublicPlaceLevel.DENOISE:
+            self.overlay.set_message(
+                "公共场所模式：仅降噪",
+                "0 显存 · 无需声纹校准",
+                dot_color=QColor(60, 180, 75),
+            )
+        elif level is PublicPlaceLevel.VOICEPRINT:
+            self.overlay.set_message(
+                "公共场所模式：声纹过滤",
+                "0 显存 · 降噪 + 声纹过滤旁人",
                 dot_color=QColor(60, 180, 75),
             )
         else:
             self.overlay.set_message(
-                "已关闭公共场所模式",
-                "",
+                "公共场所模式：强力分离（GPU）",
+                "双人语音分离 + 声纹选轨",
                 dot_color=QColor(60, 180, 75),
             )
         self.overlay.show_for_window()
         self._polish_feedback_timer.start()
+
+    def show_public_place_mode_feedback(self, enabled: bool) -> None:
+        self.show_public_place_level_feedback(
+            PublicPlaceLevel.VOICEPRINT if enabled else PublicPlaceLevel.OFF
+        )
 
     def render_debug_mode(self, enabled: bool) -> None:
         self._rendered_debug_mode = bool(enabled)
@@ -960,23 +1054,22 @@ class DesktopView:
         ready_and_idle = (
             self._rendered_state is AppState.READY and self._busy_label is None
         )
-        can_enroll = (
-            ready_and_idle and available and self._rendered_public_place_mode
-        )
+        can_enroll = ready_and_idle and available
         can_clear = ready_and_idle and enrolled
-        if not available and not enrolled:
-            self.speaker_menu.setTitle("声线校准：不可用")
-            self.enroll_speaker_action.setText("缺少声纹模型")
+        if not available:
+            self.enroll_speaker_action.setText("校准声线（缺少声纹模型）")
         elif enrolled:
-            self.speaker_menu.setTitle("声线校准：已校准")
-            self.enroll_speaker_action.setText("重新校准声线")
+            self.enroll_speaker_action.setText("重新校准声线（已校准）")
         else:
-            self.speaker_menu.setTitle("声线校准：未校准")
-            self.enroll_speaker_action.setText("校准声线")
-        self.speaker_menu.setEnabled(can_enroll or can_clear)
-        self.speaker_menu.menuAction().setEnabled(can_enroll or can_clear)
+            self.enroll_speaker_action.setText("校准声线（5秒）")
         self.enroll_speaker_action.setEnabled(can_enroll)
         self.clear_speaker_action.setEnabled(can_clear)
+        self.public_place_voiceprint_action.setEnabled(
+            ready_and_idle and available
+        )
+        self.public_place_separation_action.setEnabled(
+            ready_and_idle and available and self._rendered_separation_available
+        )
 
     def show_speaker_enrollment_progress(self) -> None:
         self._polish_feedback_timer.stop()

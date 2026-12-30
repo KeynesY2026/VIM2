@@ -25,7 +25,7 @@ from vim2.application import SingleInstanceGuard
 from vim2.audio import AudioRecorder
 from vim2.audio_frontend import PublicPlaceAudioProcessor
 from vim2.clipboard import NativeWindowsApi, WindowsClipboardPaster
-from vim2.config import Settings, SettingsRepository
+from vim2.config import PublicPlaceLevel, Settings, SettingsRepository
 from vim2.controller import AppController
 from vim2.diagnostics import clear_debug_recordings, has_debug_recordings
 from vim2.foreground import ForegroundWindowTracker
@@ -300,14 +300,20 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         on_polishing=polish_bridge.polishing_started.emit,
         on_polished=polish_bridge.polishing_finished.emit,
     )
+    initial_level = settings.public_place_level
+    if (
+        initial_level is PublicPlaceLevel.SEPARATION
+        and settings.selected_model is not ModelId.GPU
+    ):
+        initial_level = PublicPlaceLevel.VOICEPRINT
     audio_processor = PublicPlaceAudioProcessor(
         denoiser_model_path=paths.denoiser_model_path,
-        lazy=not settings.public_place_mode,
+        lazy=initial_level is PublicPlaceLevel.OFF,
     )
     speaker_guard = SpeakerGuard(
         model_path=paths.speaker_model_path,
         profile_store=SpeakerProfileStore(paths.speaker_profile_file),
-        lazy=not settings.public_place_mode,
+        lazy=initial_level in (PublicPlaceLevel.OFF, PublicPlaceLevel.DENOISE),
     )
     gpu_separator = None
     if settings.selected_model is ModelId.GPU:
@@ -315,7 +321,9 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
 
         gpu_separator = MossFormerGpuSeparator(paths.separator_model_path)
     segment_preparer = PublicPlaceSegmentPreparer(
-        speaker_guard, separator=gpu_separator
+        speaker_guard,
+        separator=gpu_separator,
+        separation_enabled=initial_level is PublicPlaceLevel.SEPARATION,
     )
     if speaker_guard.enrolled_profile is not None:
         audio_processor.calibrate_microphone(
@@ -369,7 +377,8 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             normalize_numbers=settings.normalize_numbers,
             polisher=polisher,
         ),
-        public_place_mode=settings.public_place_mode,
+        public_place_mode=initial_level is not PublicPlaceLevel.OFF,
+        public_place_level=initial_level,
         audio_processor=audio_processor,
         speaker_guard=speaker_guard,
         segment_preparer=segment_preparer,
@@ -403,6 +412,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             clear_debug_recordings(paths.debug_recordings_dir),
             not has_debug_recordings(paths.debug_recordings_dir),
         ),
+        separation_available_provider=lambda: segment_preparer.has_gpu_separator,
     )
     hotword_editor.changed.connect(controller.hotwords_file_changed)
     bridge.toggle_requested.connect(controller.toggle_recording)
@@ -416,7 +426,10 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
     view.bind_polish_availability(
         lambda: has_llama_cuda_backend(paths)
     )
-    view.render_public_place_mode(settings.public_place_mode)
+    view.render_public_place_level(
+        initial_level,
+        separation_available=segment_preparer.has_gpu_separator,
+    )
     view.render_debug_mode(settings.debug_mode)
 
     try:

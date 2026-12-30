@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import asdict, dataclass
+from enum import StrEnum
 from pathlib import Path
 
 from vim2.models import ModelId
@@ -38,6 +39,13 @@ MIN_TAIL_OVERLAP_SECONDS = 1
 MAX_TAIL_OVERLAP_SECONDS = 15
 
 
+class PublicPlaceLevel(StrEnum):
+    OFF = "off"
+    DENOISE = "denoise"
+    VOICEPRINT = "voiceprint"
+    SEPARATION = "separation"
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     selected_model: ModelId = ModelId.GPU
@@ -51,7 +59,20 @@ class Settings:
     polish_model: PolishModelId = DEFAULT_POLISH_MODEL
     polish_timeout_ms: int = DEFAULT_POLISH_TIMEOUT_MS
     public_place_mode: bool = False
+    public_place_level: PublicPlaceLevel = PublicPlaceLevel.OFF
     debug_mode: bool = False
+
+    def __post_init__(self) -> None:
+        # Keep legacy boolean flag and 4-level enum synchronized.
+        if self.public_place_level is PublicPlaceLevel.OFF and self.public_place_mode:
+            object.__setattr__(
+                self, "public_place_level", PublicPlaceLevel.VOICEPRINT
+            )
+        elif (
+            self.public_place_level is not PublicPlaceLevel.OFF
+            and not self.public_place_mode
+        ):
+            object.__setattr__(self, "public_place_mode", True)
 
 
 class SettingsRepository:
@@ -141,6 +162,26 @@ class SettingsRepository:
         if not isinstance(public_place_mode, bool):
             raise ValueError("public_place_mode must be a boolean")
 
+        raw_level = values.get("public_place_level")
+        if raw_level is not None:
+            try:
+                public_place_level = PublicPlaceLevel(raw_level)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid public_place_level: {raw_level!r}"
+                ) from exc
+            public_place_mode = public_place_level is not PublicPlaceLevel.OFF
+        else:
+            public_place_level = (
+                (
+                    PublicPlaceLevel.SEPARATION
+                    if model is ModelId.GPU
+                    else PublicPlaceLevel.VOICEPRINT
+                )
+                if public_place_mode
+                else PublicPlaceLevel.OFF
+            )
+
         debug_mode = values.get("debug_mode", False)
         if not isinstance(debug_mode, bool):
             raise ValueError("debug_mode must be a boolean")
@@ -205,6 +246,7 @@ class SettingsRepository:
             polish_model=polish_model,
             polish_timeout_ms=polish_timeout_ms,
             public_place_mode=public_place_mode,
+            public_place_level=public_place_level,
             debug_mode=debug_mode,
         )
 
@@ -213,9 +255,14 @@ class SettingsRepository:
         settings_values = asdict(settings)
         settings_values.pop("hotkey")
         settings_values.pop("debug_mode", None)
+        settings_values.pop("public_place_level", None)
         settings_values["selected_model"] = settings.selected_model.value
         settings_values["polish_device"] = settings.polish_device.value
         settings_values["polish_model"] = settings.polish_model.value
+        if settings.public_place_level is not PublicPlaceLevel.OFF:
+            settings_values["public_place_level"] = (
+                settings.public_place_level.value
+            )
         self._write_atomic(
             self._settings_path,
             json.dumps(
@@ -244,7 +291,18 @@ class SettingsRepository:
         )
 
     def save_public_place_mode(self, enabled: bool) -> None:
-        self._update_settings({"public_place_mode": bool(enabled)})
+        level = (
+            PublicPlaceLevel.VOICEPRINT if enabled else PublicPlaceLevel.OFF
+        )
+        self.save_public_place_level(level)
+
+    def save_public_place_level(self, level: PublicPlaceLevel) -> None:
+        self._update_settings(
+            {
+                "public_place_mode": level is not PublicPlaceLevel.OFF,
+                "public_place_level": level.value,
+            }
+        )
 
     def save_debug_mode(self, enabled: bool) -> None:
         self._update_local_settings({"debug_mode": bool(enabled)})

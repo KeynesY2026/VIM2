@@ -14,6 +14,7 @@ from vim2.audio_frontend import (
     ProcessedAudioBuffer,
     PublicPlaceAudioProcessor,
 )
+from vim2.config import PublicPlaceLevel
 from vim2.speaker_guard import SpeakerGuard
 from vim2.diagnostics import (
     save_debug_recording,
@@ -115,6 +116,7 @@ class VoiceSession:
         text_postprocessor: TextPostProcessor | None = None,
         draft_dir: Path | None = None,
         public_place_mode: bool = False,
+        public_place_level: PublicPlaceLevel | None = None,
         audio_processor: PublicPlaceAudioProcessor | None = None,
         speaker_guard: SpeakerGuard | None = None,
         segment_preparer: SegmentAudioPreparer | None = None,
@@ -157,7 +159,17 @@ class VoiceSession:
         self._two_pass_cancel = threading.Event()
         self._two_pass_active = False
         self._two_pass_retry_pending = False
-        self._public_place_mode = public_place_mode
+        if public_place_level is not None:
+            self._public_place_level = public_place_level
+        else:
+            self._public_place_level = (
+                PublicPlaceLevel.VOICEPRINT
+                if public_place_mode
+                else PublicPlaceLevel.OFF
+            )
+        self._public_place_mode = (
+            self._public_place_level is not PublicPlaceLevel.OFF
+        )
         self._audio_processor = audio_processor
         self._speaker_guard = speaker_guard
         self._segment_preparer: SegmentAudioPreparer | None = (
@@ -170,6 +182,7 @@ class VoiceSession:
                 else None
             )
         )
+        self._sync_public_place_level_components()
         self._debug_mode = debug_mode
         self._debug_recordings_dir = debug_recordings_dir
         self._processed_buffer = ProcessedAudioBuffer()
@@ -182,34 +195,64 @@ class VoiceSession:
     def public_place_mode(self) -> bool:
         return self._public_place_mode
 
+    @property
+    def public_place_level(self) -> PublicPlaceLevel:
+        return self._public_place_level
+
+    @property
+    def _voiceprint_active(self) -> bool:
+        return self._public_place_level in (
+            PublicPlaceLevel.VOICEPRINT,
+            PublicPlaceLevel.SEPARATION,
+        )
+
     def set_public_place_mode(self, enabled: bool) -> None:
-        self._public_place_mode = bool(enabled)
-        if self._public_place_mode:
-            if self._audio_processor is not None:
-                ensure = getattr(self._audio_processor, "ensure_loaded", None)
-                if callable(ensure):
-                    ensure()
-            if self._segment_preparer is not None:
-                self._segment_preparer.ensure_loaded()
-            elif self._speaker_guard is not None:
-                ensure_sg = getattr(self._speaker_guard, "ensure_loaded", None)
-                if callable(ensure_sg):
-                    ensure_sg()
-        else:
-            if self._audio_processor is not None:
-                unload = getattr(self._audio_processor, "unload", None)
-                if callable(unload):
-                    unload()
-            if self._segment_preparer is not None:
-                self._segment_preparer.unload()
-            elif self._speaker_guard is not None:
-                unload_sg = getattr(self._speaker_guard, "unload", None)
-                if callable(unload_sg):
-                    unload_sg()
+        self.set_public_place_level(
+            PublicPlaceLevel.VOICEPRINT if enabled else PublicPlaceLevel.OFF
+        )
+
+    def set_public_place_level(self, level: PublicPlaceLevel) -> None:
+        self._public_place_level = level
+        self._public_place_mode = level is not PublicPlaceLevel.OFF
+        self._sync_public_place_level_components()
         preview_engine = getattr(self._recognizer, "preview_engine", None)
         set_mode = getattr(preview_engine, "set_public_place_mode", None)
         if callable(set_mode):
             set_mode(self._public_place_mode)
+
+    def _sync_public_place_level_components(self) -> None:
+        level = self._public_place_level
+        # 1. Denoiser (GTCRN): active in DENOISE / VOICEPRINT / SEPARATION; unloaded in OFF
+        if self._audio_processor is not None:
+            if level is PublicPlaceLevel.OFF:
+                unload = getattr(self._audio_processor, "unload", None)
+                if callable(unload):
+                    unload()
+            else:
+                ensure = getattr(self._audio_processor, "ensure_loaded", None)
+                if callable(ensure):
+                    ensure()
+
+        # 2. SpeakerGuard + GPU MossFormer2 separator
+        if self._segment_preparer is not None:
+            set_sep = getattr(
+                self._segment_preparer, "set_separation_enabled", None
+            )
+            if callable(set_sep):
+                set_sep(level is PublicPlaceLevel.SEPARATION)
+            if level in (PublicPlaceLevel.OFF, PublicPlaceLevel.DENOISE):
+                self._segment_preparer.unload()
+            else:
+                self._segment_preparer.ensure_loaded()
+        elif self._speaker_guard is not None:
+            if level in (PublicPlaceLevel.OFF, PublicPlaceLevel.DENOISE):
+                unload_sg = getattr(self._speaker_guard, "unload", None)
+                if callable(unload_sg):
+                    unload_sg()
+            else:
+                ensure_sg = getattr(self._speaker_guard, "ensure_loaded", None)
+                if callable(ensure_sg):
+                    ensure_sg()
 
     @property
     def debug_mode(self) -> bool:
@@ -841,7 +884,7 @@ class VoiceSession:
         self._pass1_cursor = 0
         self._last_pass1_text = ""
         self._pass1_speaker_blocked = bool(
-            self._public_place_mode
+            self._voiceprint_active
             and self._speaker_guard is not None
             and getattr(self._speaker_guard, "has_enrolled_profile", False)
         )
@@ -904,7 +947,7 @@ class VoiceSession:
 
     def _uses_gpu_pass1_separation(self) -> bool:
         return (
-            self._public_place_mode
+            self._public_place_level is PublicPlaceLevel.SEPARATION
             and self._segment_preparer is not None
             and bool(getattr(self._segment_preparer, "can_separate_live", False))
         )
@@ -1072,7 +1115,7 @@ class VoiceSession:
                 self._last_pass1_text = ""
                 self._pass1_frozen_prefix = ""
                 self._pass1_speaker_blocked = bool(
-                    self._public_place_mode
+                    self._voiceprint_active
                     and self._speaker_guard is not None
                     and getattr(self._speaker_guard, "has_enrolled_profile", False)
                 )
@@ -1096,7 +1139,7 @@ class VoiceSession:
         is_speech: bool,
     ) -> None:
         if (
-            not self._public_place_mode
+            not self._voiceprint_active
             or self._speaker_guard is None
             or not getattr(self._speaker_guard, "is_available", True)
         ):
@@ -1189,7 +1232,7 @@ class VoiceSession:
 
             speaker_note = ""
             segment_was_masked = False
-            if self._public_place_mode and self._segment_preparer is not None:
+            if self._voiceprint_active and self._segment_preparer is not None:
                 prepared = self._segment_preparer.prepare(
                     audio, cancel_event=cancel_event
                 )
@@ -1217,7 +1260,7 @@ class VoiceSession:
                 if prepared.modified:
                     segment_was_masked = True
                     audio = prepared.audio
-            elif self._public_place_mode and self._speaker_guard is not None:
+            elif self._voiceprint_active and self._speaker_guard is not None:
                 check = self._speaker_guard.verify_segment(
                     audio.samples, audio.sample_rate
                 )
@@ -1617,7 +1660,7 @@ class VoiceSession:
                 artifact.sample_rate,
                 start_frame=rec.start_frame,
             )
-            if self._public_place_mode and self._segment_preparer is not None:
+            if self._voiceprint_active and self._segment_preparer is not None:
                 prepared = self._segment_preparer.prepare(segment_audio)
                 if not prepared.accepted:
                     rec.status = rec.status.__class__.REFINING

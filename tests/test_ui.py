@@ -793,20 +793,26 @@ def test_render_state_skips_redundant_icon_and_microphone_menu_rebuilds(
 
 
 def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
+    from vim2.config import PublicPlaceLevel
+
     _app()
     view = DesktopView()
 
-    assert view.public_place_mode_action.text() == "公共场所模式"
-    assert view.public_place_mode_action.isCheckable()
-    assert not view.public_place_mode_action.isChecked()
+    assert view.public_place_menu.title() == "公共场所模式：关闭"
+    assert view.public_place_off_action.isChecked()
     assert view.debug_mode_action.text() == "调试模式"
 
     view.render_state(AppState.READY, ModelId.CPU)
-    assert view.public_place_mode_action.isEnabled()
+    assert view.public_place_menu.isEnabled()
 
-    view.render_public_place_mode(True)
-    assert view.public_place_mode_action.isChecked()
-    assert view.tray.toolTip() == "VIM2 · 已就绪 · 公共场所模式"
+    view.render_speaker_enrollment(enrolled=False, available=True)
+    view.render_public_place_level(
+        PublicPlaceLevel.VOICEPRINT, separation_available=False
+    )
+    assert view.public_place_menu.title() == "公共场所模式：声纹过滤"
+    assert view.public_place_voiceprint_action.isChecked()
+    assert not view.public_place_separation_action.isEnabled()
+    assert view.tray.toolTip() == "VIM2 · 已就绪 · 公共场所模式（声纹过滤）"
 
     view.overlay.set_recording(preview="测试")
     assert view.overlay.status_text == "轻声录音"
@@ -814,46 +820,36 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
     assert view.overlay.status_text == "轻声录音"
 
     view.render_state(AppState.RECORDING, ModelId.CPU)
-    assert not view.public_place_mode_action.isEnabled()
-    assert view.tray.toolTip() == "VIM2 · 正在录音 · 公共场所模式"
+    assert not view.public_place_menu.isEnabled()
+    assert view.tray.toolTip() == "VIM2 · 正在录音 · 公共场所模式（声纹过滤）"
 
-    view.render_public_place_mode(False)
+    view.render_public_place_level(PublicPlaceLevel.OFF)
     view.overlay.set_recording(preview="测试")
     assert view.overlay.status_text == "正在录音"
     assert "公共场所模式" not in view.tray.toolTip()
 
-    view.render_state(AppState.READY, ModelId.CPU)
-    # Normal mode: enrolling is disabled, but clearing an existing profile remains enabled
-    view.render_speaker_enrollment(enrolled=False, available=True)
-    assert view.speaker_menu.title() == "声线校准：未校准"
-    assert not view.speaker_menu.isEnabled()
-    assert not view.enroll_speaker_action.isEnabled()
-
-    view.render_speaker_enrollment(enrolled=True, available=True)
-    assert view.speaker_menu.isEnabled()
-    assert not view.enroll_speaker_action.isEnabled()
-    assert view.clear_speaker_action.isEnabled()
-
-    view.render_public_place_mode(True)
-    view.render_speaker_enrollment(enrolled=False, available=True)
-    assert view.speaker_menu.isEnabled()
-    assert view.enroll_speaker_action.text() == "校准声线"
+    view.render_state(AppState.READY, ModelId.GPU)
+    view.render_public_place_level(
+        PublicPlaceLevel.SEPARATION, separation_available=True
+    )
+    assert view.public_place_separation_action.isEnabled()
+    assert view.public_place_separation_action.isChecked()
+    assert view.enroll_speaker_action.text() == "校准声线（5秒）"
     assert view.enroll_speaker_action.isEnabled()
     assert not view.clear_speaker_action.isEnabled()
 
     view.render_speaker_enrollment(enrolled=True, available=True)
-    assert view.speaker_menu.title() == "声线校准：已校准"
-    assert view.enroll_speaker_action.text() == "重新校准声线"
+    assert view.enroll_speaker_action.text() == "重新校准声线（已校准）"
     assert view.clear_speaker_action.isEnabled()
 
     # Busy state while READY disables config actions and updates tooltip
     view.set_busy("正在校准声线")
-    assert view.tray.toolTip() == "VIM2 · 正在校准声线 · 公共场所模式"
-    assert not view.public_place_mode_action.isEnabled()
+    assert view.tray.toolTip() == "VIM2 · 正在校准声线 · 公共场所模式（强力分离）"
+    assert not view.public_place_menu.isEnabled()
     assert not view.enroll_speaker_action.isEnabled()
     assert not view.debug_mode_action.isEnabled()
     view.set_busy(None)
-    assert view.tray.toolTip() == "VIM2 · 已就绪 · 公共场所模式"
-    assert view.public_place_mode_action.isEnabled()
+    assert view.tray.toolTip() == "VIM2 · 已就绪 · 公共场所模式（强力分离）"
+    assert view.public_place_menu.isEnabled()
     view.overlay.close()
 

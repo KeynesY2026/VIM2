@@ -55,9 +55,11 @@ class PublicPlaceSegmentPreparer:
         speaker_guard: SpeakerGuard,
         *,
         separator: MossFormerGpuSeparator | None = None,
+        separation_enabled: bool = True,
     ) -> None:
         self._speaker_guard = speaker_guard
         self._separator = separator
+        self._separation_enabled = separation_enabled
 
     @property
     def speaker_guard(self) -> SpeakerGuard:
@@ -70,10 +72,16 @@ class PublicPlaceSegmentPreparer:
     @property
     def can_separate_live(self) -> bool:
         return (
-            self._separator is not None
+            self._separation_enabled
+            and self._separator is not None
             and self._separator.is_available
             and self._speaker_guard.has_reference
         )
+
+    def set_separation_enabled(self, enabled: bool) -> None:
+        self._separation_enabled = bool(enabled)
+        if not self._separation_enabled and self._separator is not None:
+            self._separator.unload()
 
     def separate_block_for_preview(
         self,
@@ -113,7 +121,11 @@ class PublicPlaceSegmentPreparer:
 
     def ensure_loaded(self) -> None:
         self._speaker_guard.ensure_loaded()
-        if self._separator is not None and self._separator.is_available:
+        if (
+            self._separation_enabled
+            and self._separator is not None
+            and self._separator.is_available
+        ):
             self._separator.ensure_loaded()
 
     def unload(self) -> None:
@@ -130,9 +142,10 @@ class PublicPlaceSegmentPreparer:
         if cancel_event is not None and cancel_event.is_set():
             return PreparedSegment(audio, False, False, None, "cancelled", 0.0)
 
-        # GPU 2-speaker separation path (only when separator available & voiceprint exists)
+        # GPU 2-speaker separation path (only when enabled, available & voiceprint exists)
         if (
-            self._separator is not None
+            self._separation_enabled
+            and self._separator is not None
             and self._separator.is_available
             and self._speaker_guard.has_reference
             and audio.duration_seconds >= 0.8

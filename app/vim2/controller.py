@@ -6,7 +6,7 @@ from pathlib import Path
 import threading
 from typing import Callable, Protocol
 
-from vim2.config import Settings
+from vim2.config import PublicPlaceLevel, Settings
 from vim2.hotwords import HotwordSnapshot
 from vim2.models import MODEL_SPECS, ModelId
 from vim2.paths import AppPaths
@@ -114,7 +114,8 @@ class AppController:
         enroll_speaker: Callable[[], object] | None = None,
         clear_speaker: Callable[[], None] | None = None,
         speaker_status_provider: Callable[[], tuple[bool, bool]] | None = None,
-        clear_debug_recordings: Callable[[], int] | None = None,
+        clear_debug_recordings: Callable[[], object] | None = None,
+        separation_available_provider: Callable[[], bool] | None = None,
     ) -> None:
         self._machine = machine
         self._settings = settings
@@ -131,6 +132,7 @@ class AppController:
         self._clear_speaker = clear_speaker
         self._speaker_status_provider = speaker_status_provider
         self._clear_debug_recordings = clear_debug_recordings
+        self._separation_available_provider = separation_available_provider
         if preflight_check is not None:
             self._preflight_check: Callable[[ModelId], PreflightResult] | None = (
                 preflight_check
@@ -174,6 +176,10 @@ class AppController:
     @property
     def public_place_mode(self) -> bool:
         return self._settings.public_place_mode
+
+    @property
+    def public_place_level(self) -> PublicPlaceLevel:
+        return self._settings.public_place_level
 
     @property
     def debug_mode(self) -> bool:
@@ -734,7 +740,11 @@ class AppController:
             render_fn(self.polish_device, self.polish_model)
 
     def set_public_place_mode(self, enabled: bool) -> None:
-        target = bool(enabled)
+        self.set_public_place_level(
+            PublicPlaceLevel.VOICEPRINT if enabled else PublicPlaceLevel.OFF
+        )
+
+    def set_public_place_level(self, level: PublicPlaceLevel) -> None:
         if (
             self._shutting_down
             or self.state is not AppState.READY
@@ -742,28 +752,70 @@ class AppController:
         ):
             self._render_public_place_mode()
             return
-        if target is self.public_place_mode:
+        if level is PublicPlaceLevel.SEPARATION and (
+            self._separation_available_provider is not None
+            and not self._separation_available_provider()
+        ):
             self._render_public_place_mode()
             return
-        self._settings = replace(self._settings, public_place_mode=target)
-        save_fn = getattr(
-            self._settings_repository, "save_public_place_mode", None
+        if level is self.public_place_level:
+            self._render_public_place_mode()
+            return
+        enabled = level is not PublicPlaceLevel.OFF
+        self._settings = replace(
+            self._settings,
+            public_place_mode=enabled,
+            public_place_level=level,
         )
-        if save_fn is not None:
-            save_fn(target)
-        set_session_mode = getattr(
-            self._session, "set_public_place_mode", None
+        save_level = getattr(
+            self._settings_repository, "save_public_place_level", None
         )
-        if callable(set_session_mode):
-            set_session_mode(target)
+        if callable(save_level):
+            save_level(level)
+        else:
+            save_fn = getattr(
+                self._settings_repository, "save_public_place_mode", None
+            )
+            if callable(save_fn):
+                save_fn(enabled)
+        set_session_level = getattr(
+            self._session, "set_public_place_level", None
+        )
+        if callable(set_session_level):
+            set_session_level(level)
+        else:
+            set_session_mode = getattr(
+                self._session, "set_public_place_mode", None
+            )
+            if callable(set_session_mode):
+                set_session_mode(enabled)
         self._render_public_place_mode()
-        show_feedback = getattr(
-            self._view, "show_public_place_mode_feedback", None
+        show_level_feedback = getattr(
+            self._view, "show_public_place_level_feedback", None
         )
-        if callable(show_feedback):
-            show_feedback(target)
+        if callable(show_level_feedback):
+            show_level_feedback(level)
+        else:
+            show_feedback = getattr(
+                self._view, "show_public_place_mode_feedback", None
+            )
+            if callable(show_feedback):
+                show_feedback(enabled)
 
     def _render_public_place_mode(self) -> None:
+        render_level = getattr(
+            self._view, "render_public_place_level", None
+        )
+        if callable(render_level):
+            sep_avail = (
+                self._separation_available_provider()
+                if self._separation_available_provider is not None
+                else False
+            )
+            render_level(
+                self.public_place_level, separation_available=sep_avail
+            )
+            return
         render_fn = getattr(self._view, "render_public_place_mode", None)
         if render_fn is not None:
             render_fn(self.public_place_mode)
