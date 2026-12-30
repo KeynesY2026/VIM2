@@ -323,13 +323,20 @@ class SpeakerGuard:
             return SpeakerMaskResult(pcm, True, 1.0, None, "disabled")
 
         duration = pcm.size / max(1, sample_rate)
-        if duration < 1.8:
+        if duration < 3.5:
             check = self.verify_segment(pcm, sample_rate)
-            if not check.accepted:
+            if check.accepted:
                 return SpeakerMaskResult(
-                    np.zeros_like(pcm), False, 0.0, check.similarity, check.source
+                    pcm, True, 1.0, check.similarity, check.source
                 )
-            return SpeakerMaskResult(pcm, True, 1.0, check.similarity, check.source)
+            if duration < 1.8:
+                return SpeakerMaskResult(
+                    np.zeros_like(pcm),
+                    False,
+                    0.0,
+                    check.similarity,
+                    check.source,
+                )
 
         # Ensure an anchor exists (enrolled profile or session anchor).
         ref_vec = self._enrolled_vec if self._enrolled_vec is not None else self._session_anchor
@@ -345,44 +352,69 @@ class SpeakerGuard:
         win_frames = max(1, int(sample_rate * window_seconds))
         hop_frames = max(1, int(sample_rate * hop_seconds))
 
-        keep_votes = np.zeros(pcm.size, dtype=np.float32)
-        total_votes = np.zeros(pcm.size, dtype=np.float32)
-        kept_sims: list[float] = []
-        all_sims: list[float] = []
-
         starts = list(range(0, max(1, pcm.size - win_frames + 1), hop_frames))
         last_start = max(0, pcm.size - win_frames)
         if starts[-1] != last_start:
             starts.append(last_start)
 
+        win_sims: list[float | None] = []
+        win_bounds: list[tuple[int, int]] = []
         for start in starts:
             end = min(pcm.size, start + win_frames)
+            win_bounds.append((start, end))
             seg = pcm[start:end]
             rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2)))
-            total_votes[start:end] += 1.0
             if rms < 1e-4:
+                win_sims.append(None)
                 continue
             vec = self._extract_embedding(seg, sample_rate)
             if vec is None:
+                win_sims.append(None)
                 continue
-            sim = self._cosine_similarity(ref_vec, vec)
-            all_sims.append(sim)
-            if sim >= self._similarity_threshold:
-                keep_votes[start:end] += 1.0
-                kept_sims.append(sim)
+            win_sims.append(self._cosine_similarity(ref_vec, vec))
 
+        all_sims = [s for s in win_sims if s is not None]
         if not all_sims:
             return SpeakerMaskResult(pcm, True, 1.0, None, "unextractable")
 
-        if not kept_sims:
-            max_sim = max(all_sims)
+        # Dual-threshold hysteresis: high-confidence seed windows (>= seed_th)
+        # confirm primary speech, then grow contiguously into adjacent windows
+        # (>= extend_th) to preserve onset syllables and mild background overlap
+        # without ever admitting standalone bystander passages.
+        seed_th = self._similarity_threshold
+        extend_th = max(0.24, seed_th - 0.05)
+        win_keep = [
+            (s is not None and s >= seed_th) for s in win_sims
+        ]
+        if not any(win_keep):
             return SpeakerMaskResult(
                 np.zeros_like(pcm),
                 False,
                 0.0,
-                max_sim,
+                max(all_sims),
                 f"{source_prefix}_rejected",
             )
+        # Bounded 1-step neighbor hysteresis: expand only 1 window adjacent to a
+        # confirmed seed (>= seed_th) when similarity >= extend_th, preserving
+        # onset/overlap edges without ever chaining into bystander passages.
+        seeds = list(win_keep)
+        for idx in range(len(win_keep)):
+            if seeds[idx] or win_sims[idx] is None or win_sims[idx] < extend_th:
+                continue
+            left_seed = idx > 0 and seeds[idx - 1]
+            right_seed = idx + 1 < len(seeds) and seeds[idx + 1]
+            if left_seed or right_seed:
+                win_keep[idx] = True
+
+        keep_votes = np.zeros(pcm.size, dtype=np.float32)
+        total_votes = np.zeros(pcm.size, dtype=np.float32)
+        kept_sims: list[float] = []
+        for (start, end), sim, kept in zip(win_bounds, win_sims, win_keep):
+            total_votes[start:end] += 1.0
+            if kept:
+                keep_votes[start:end] += 1.0
+                if sim is not None:
+                    kept_sims.append(sim)
 
         # Use majority vote across overlapping windows so a single boundary window
         # overlapping 0.4s of primary speech does not pull in 0.6s of bystander bleed.

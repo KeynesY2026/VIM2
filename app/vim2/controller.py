@@ -804,6 +804,12 @@ class AppController:
         enrolled, available = self._speaker_status_provider()
         render_fn(enrolled=enrolled, available=available)
 
+    def toggle_speaker_voice(self, enabled: bool) -> None:
+        if enabled:
+            self.enroll_speaker_voice()
+        else:
+            self.clear_speaker_voice()
+
     def enroll_speaker_voice(self) -> None:
         if (
             self._shutting_down

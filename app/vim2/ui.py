@@ -484,10 +484,10 @@ class DesktopView:
         self.public_place_mode_action.setCheckable(True)
         self.public_place_mode_action.setChecked(False)
         self.public_place_mode_action.setEnabled(False)
-        self.enroll_speaker_action = QAction("校准本人声线（5秒）")
+        self.enroll_speaker_action = QAction("本人声线校准（5秒）")
+        self.enroll_speaker_action.setCheckable(True)
+        self.enroll_speaker_action.setChecked(False)
         self.enroll_speaker_action.setEnabled(False)
-        self.clear_speaker_action = QAction("清除本人声线")
-        self.clear_speaker_action.setEnabled(False)
         self.debug_mode_action = QAction("调试模式（保存最近100条录音）")
         self.debug_mode_action.setCheckable(True)
         self.debug_mode_action.setChecked(False)
@@ -505,7 +505,6 @@ class DesktopView:
         self.polish_menu.addAction(self.polish_gpu_action)
         self.menu.addAction(self.public_place_mode_action)
         self.menu.addAction(self.enroll_speaker_action)
-        self.menu.addAction(self.clear_speaker_action)
         self.menu.addSeparator()
         self.menu.addAction(self.debug_mode_action)
         self.menu.addSeparator()
@@ -578,14 +577,9 @@ class DesktopView:
             )(bool(checked))
         )
         self.enroll_speaker_action.triggered.connect(
-            lambda: getattr(
-                controller, "enroll_speaker_voice", lambda: None
-            )()
-        )
-        self.clear_speaker_action.triggered.connect(
-            lambda: getattr(
-                controller, "clear_speaker_voice", lambda: None
-            )()
+            lambda checked=False: getattr(
+                controller, "toggle_speaker_voice", lambda _v: None
+            )(bool(checked))
         )
         self.debug_mode_action.triggered.connect(
             lambda checked=False: getattr(
@@ -890,13 +884,15 @@ class DesktopView:
         self._rendered_speaker_available = bool(available)
         can_operate = self._rendered_state is AppState.READY
         if not available:
-            self.enroll_speaker_action.setText("校准本人声线（缺少声纹模型）")
+            self.enroll_speaker_action.setText("本人声线校准（缺少声纹模型）")
         elif enrolled:
-            self.enroll_speaker_action.setText("重新校准本人声线（已录入）")
+            self.enroll_speaker_action.setText("本人声线已校准（再次点击清除）")
         else:
-            self.enroll_speaker_action.setText("校准本人声线（5秒）")
-        self.enroll_speaker_action.setEnabled(can_operate and available)
-        self.clear_speaker_action.setEnabled(can_operate and enrolled)
+            self.enroll_speaker_action.setText("本人声线校准（5秒）")
+        self.enroll_speaker_action.setChecked(self._rendered_speaker_enrolled)
+        self.enroll_speaker_action.setEnabled(
+            can_operate and (available or enrolled)
+        )
 
     def show_speaker_enrollment_progress(self) -> None:
         self._polish_feedback_timer.stop()

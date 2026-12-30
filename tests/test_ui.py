@@ -823,12 +823,14 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
 
     view.render_state(AppState.READY, ModelId.CPU)
     view.render_speaker_enrollment(enrolled=False, available=True)
-    assert view.enroll_speaker_action.text() == "校准本人声线（5秒）"
+    assert view.enroll_speaker_action.text() == "本人声线校准（5秒）"
+    assert view.enroll_speaker_action.isCheckable()
+    assert not view.enroll_speaker_action.isChecked()
     assert view.enroll_speaker_action.isEnabled()
-    assert not view.clear_speaker_action.isEnabled()
 
     view.render_speaker_enrollment(enrolled=True, available=True)
-    assert view.enroll_speaker_action.text() == "重新校准本人声线（已录入）"
-    assert view.clear_speaker_action.isEnabled()
+    assert view.enroll_speaker_action.text() == "本人声线已校准（再次点击清除）"
+    assert view.enroll_speaker_action.isChecked()
+    assert view.enroll_speaker_action.isEnabled()
     view.overlay.close()
 
