@@ -104,6 +104,7 @@ class PublicPlaceAudioProcessor:
         config: PublicPlaceConfig | None = None,
         denoiser_model_path: Path | None = None,
         sherpa_module: Any | None = None,
+        lazy: bool = False,
     ) -> None:
         self._sample_rate = sample_rate
         self._config = config or PublicPlaceConfig()
@@ -116,7 +117,8 @@ class PublicPlaceAudioProcessor:
         self._backend = "dsp_fallback"
         self._denoiser_pending = np.empty(0, dtype=np.float32)
         self._denoiser_started = False
-        self._load_denoiser()
+        if not lazy:
+            self._load_denoiser()
 
         self._gate_gain = 1.0
         self._gate_hold_remaining = 0
@@ -205,6 +207,16 @@ class PublicPlaceAudioProcessor:
             )
             self._denoiser = None
             self._backend = "dsp_fallback"
+
+    def ensure_loaded(self) -> None:
+        if self._denoiser is None and self._denoiser_model_path is not None:
+            self._load_denoiser()
+
+    def unload(self) -> None:
+        self._denoiser = None
+        self._backend = "dsp_fallback"
+        self._denoiser_pending = np.empty(0, dtype=np.float32)
+        self._denoiser_started = False
 
     def reset(self) -> None:
         self._hpf.reset()

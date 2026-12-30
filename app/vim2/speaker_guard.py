@@ -121,6 +121,7 @@ class SpeakerGuard:
         profile_store: SpeakerProfileStore | None = None,
         similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
         sherpa_module: Any | None = None,
+        lazy: bool = False,
     ) -> None:
         self._model_path = model_path
         self._profile_store = profile_store
@@ -132,12 +133,25 @@ class SpeakerGuard:
         self._session_anchor: np.ndarray | None = None
         self._lock = threading.RLock()
 
-        self._load_extractor()
+        if not lazy:
+            self._load_extractor()
         self._load_profile()
 
     @property
     def is_available(self) -> bool:
-        return self._extractor is not None
+        return self._extractor is not None or (
+            self._model_path is not None and self._model_path.is_file()
+        )
+
+    def ensure_loaded(self) -> None:
+        with self._lock:
+            if self._extractor is None:
+                self._load_extractor()
+
+    def unload(self) -> None:
+        with self._lock:
+            self._extractor = None
+            self._session_anchor = None
 
     @property
     def has_enrolled_profile(self) -> bool:
@@ -208,6 +222,8 @@ class SpeakerGuard:
         self, samples: np.ndarray, sample_rate: int = 16_000
     ) -> SpeakerProfile:
         with self._lock:
+            if self._extractor is None:
+                self._load_extractor()
             if self._extractor is None:
                 raise RuntimeError(
                     "声纹模型未加载，请确认 .models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx 存在。"

@@ -299,11 +299,13 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         on_polished=polish_bridge.polishing_finished.emit,
     )
     audio_processor = PublicPlaceAudioProcessor(
-        denoiser_model_path=paths.denoiser_model_path
+        denoiser_model_path=paths.denoiser_model_path,
+        lazy=not settings.public_place_mode,
     )
     speaker_guard = SpeakerGuard(
         model_path=paths.speaker_model_path,
         profile_store=SpeakerProfileStore(paths.speaker_profile_file),
+        lazy=not settings.public_place_mode,
     )
     if speaker_guard.enrolled_profile is not None:
         audio_processor.calibrate_microphone(

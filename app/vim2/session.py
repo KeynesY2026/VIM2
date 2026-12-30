@@ -169,6 +169,24 @@ class VoiceSession:
 
     def set_public_place_mode(self, enabled: bool) -> None:
         self._public_place_mode = bool(enabled)
+        if self._public_place_mode:
+            if self._audio_processor is not None:
+                ensure = getattr(self._audio_processor, "ensure_loaded", None)
+                if callable(ensure):
+                    ensure()
+            if self._speaker_guard is not None:
+                ensure_sg = getattr(self._speaker_guard, "ensure_loaded", None)
+                if callable(ensure_sg):
+                    ensure_sg()
+        else:
+            if self._audio_processor is not None:
+                unload = getattr(self._audio_processor, "unload", None)
+                if callable(unload):
+                    unload()
+            if self._speaker_guard is not None:
+                unload_sg = getattr(self._speaker_guard, "unload", None)
+                if callable(unload_sg):
+                    unload_sg()
         preview_engine = getattr(self._recognizer, "preview_engine", None)
         set_mode = getattr(preview_engine, "set_public_place_mode", None)
         if callable(set_mode):
