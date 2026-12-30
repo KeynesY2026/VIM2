@@ -158,6 +158,49 @@ class SpeakerGuard:
         return self._enrolled_vec is not None
 
     @property
+    def has_reference(self) -> bool:
+        with self._lock:
+            return (
+                self._enrolled_vec is not None
+                or self._session_anchor is not None
+            )
+
+    @property
+    def similarity_threshold(self) -> float:
+        return self._similarity_threshold
+
+    def score_track(
+        self, samples: np.ndarray, sample_rate: int = 16_000
+    ) -> float | None:
+        """Read-only cosine similarity against the enrolled or session anchor.
+
+        Unlike verify_segment(), this never mutates _session_anchor and never
+        returns a permissive default for short or silent tracks.
+        """
+        with self._lock:
+            if self._extractor is None:
+                self._load_extractor()
+            if self._extractor is None:
+                return None
+            ref_vec = (
+                self._enrolled_vec
+                if self._enrolled_vec is not None
+                else self._session_anchor
+            )
+            if ref_vec is None:
+                return None
+            pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
+            if pcm.size / max(1, sample_rate) < MIN_VERIFY_SECONDS:
+                return None
+            rms = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)))
+            if rms < 1e-4:
+                return None
+            vec = self._extract_embedding(pcm, sample_rate)
+            if vec is None:
+                return None
+            return self._cosine_similarity(ref_vec, vec)
+
+    @property
     def enrolled_profile(self) -> SpeakerProfile | None:
         return self._enrolled_profile
 

@@ -28,6 +28,10 @@ from vim2.postprocessing import (
 )
 from vim2.preview import CpuPreviewPolicy, DraftPreviewPolicy
 from vim2.recognizer import TranscriptionCancelled
+from vim2.segment_audio import (
+    PublicPlaceSegmentPreparer,
+    SegmentAudioPreparer,
+)
 from vim2.state import AppState, StateMachine
 from vim2.transcript import (
     StableCheckpoint,
@@ -113,6 +117,7 @@ class VoiceSession:
         public_place_mode: bool = False,
         audio_processor: PublicPlaceAudioProcessor | None = None,
         speaker_guard: SpeakerGuard | None = None,
+        segment_preparer: SegmentAudioPreparer | None = None,
         debug_mode: bool = False,
         debug_recordings_dir: Path | None = None,
     ) -> None:
@@ -155,6 +160,16 @@ class VoiceSession:
         self._public_place_mode = public_place_mode
         self._audio_processor = audio_processor
         self._speaker_guard = speaker_guard
+        self._segment_preparer: SegmentAudioPreparer | None = (
+            segment_preparer
+            if segment_preparer is not None
+            else (
+                PublicPlaceSegmentPreparer(speaker_guard)
+                if speaker_guard is not None
+                and hasattr(speaker_guard, "mask_non_primary_audio")
+                else None
+            )
+        )
         self._debug_mode = debug_mode
         self._debug_recordings_dir = debug_recordings_dir
         self._processed_buffer = ProcessedAudioBuffer()
@@ -174,7 +189,9 @@ class VoiceSession:
                 ensure = getattr(self._audio_processor, "ensure_loaded", None)
                 if callable(ensure):
                     ensure()
-            if self._speaker_guard is not None:
+            if self._segment_preparer is not None:
+                self._segment_preparer.ensure_loaded()
+            elif self._speaker_guard is not None:
                 ensure_sg = getattr(self._speaker_guard, "ensure_loaded", None)
                 if callable(ensure_sg):
                     ensure_sg()
@@ -183,7 +200,9 @@ class VoiceSession:
                 unload = getattr(self._audio_processor, "unload", None)
                 if callable(unload):
                     unload()
-            if self._speaker_guard is not None:
+            if self._segment_preparer is not None:
+                self._segment_preparer.unload()
+            elif self._speaker_guard is not None:
                 unload_sg = getattr(self._speaker_guard, "unload", None)
                 if callable(unload_sg):
                     unload_sg()
@@ -831,7 +850,9 @@ class VoiceSession:
         self._pass1_frozen_prefix = ""
         self._two_pass_session_id = self._segment_store.start_session()
         self._processed_buffer.reset()
-        if self._speaker_guard is not None:
+        if self._segment_preparer is not None:
+            self._segment_preparer.reset_session()
+        elif self._speaker_guard is not None:
             self._speaker_guard.reset_session()
         if self._use_public_place_frontend():
             assert self._audio_processor is not None
@@ -1123,64 +1144,57 @@ class VoiceSession:
 
             speaker_note = ""
             segment_was_masked = False
-            if self._public_place_mode and self._speaker_guard is not None:
-                mask_fn = getattr(
-                    self._speaker_guard, "mask_non_primary_audio", None
+            if self._public_place_mode and self._segment_preparer is not None:
+                prepared = self._segment_preparer.prepare(
+                    audio, cancel_event=cancel_event
                 )
-                if callable(mask_fn):
-                    masked = mask_fn(audio.samples, audio.sample_rate)
-                    sim_val = (
-                        f"{masked.similarity:.3f}"
-                        if masked.similarity is not None
-                        else "n/a"
+                sim_val = (
+                    f"{prepared.similarity:.3f}"
+                    if prepared.similarity is not None
+                    else "n/a"
+                )
+                speaker_note = (
+                    f" speaker={prepared.source}({sim_val},kept={prepared.kept_ratio:.0%})"
+                )
+                if not prepared.accepted:
+                    logging.getLogger(__name__).info(
+                        "Two-pass segment rejected by speaker guard: id=%d dur=%.2fs "
+                        "sim=%s source=%s",
+                        item.key.segment_id,
+                        audio.duration_seconds,
+                        sim_val,
+                        prepared.source,
                     )
-                    speaker_note = (
-                        f" speaker={masked.source}({sim_val},kept={masked.kept_ratio:.0%})"
+                    self._recorder.discard(audio)
+                    if self._segment_store.mark_finalized(item.key, ""):
+                        self._release_safe_pcm()
+                    continue
+                if prepared.modified:
+                    segment_was_masked = True
+                    audio = prepared.audio
+            elif self._public_place_mode and self._speaker_guard is not None:
+                check = self._speaker_guard.verify_segment(
+                    audio.samples, audio.sample_rate
+                )
+                sim_val = (
+                    f"{check.similarity:.3f}"
+                    if check.similarity is not None
+                    else "n/a"
+                )
+                speaker_note = f" speaker={check.source}({sim_val})"
+                if not check.accepted:
+                    logging.getLogger(__name__).info(
+                        "Two-pass segment rejected by speaker guard: id=%d dur=%.2fs "
+                        "sim=%s source=%s",
+                        item.key.segment_id,
+                        audio.duration_seconds,
+                        sim_val,
+                        check.source,
                     )
-                    if not masked.accepted:
-                        logging.getLogger(__name__).info(
-                            "Two-pass segment rejected by speaker guard: id=%d dur=%.2fs "
-                            "sim=%s source=%s",
-                            item.key.segment_id,
-                            audio.duration_seconds,
-                            sim_val,
-                            masked.source,
-                        )
-                        self._recorder.discard(audio)
-                        if self._segment_store.mark_finalized(item.key, ""):
-                            self._release_safe_pcm()
-                        continue
-                    if masked.kept_ratio < 0.999:
-                        segment_was_masked = True
-                        audio = AudioArtifact(
-                            masked.samples,
-                            audio.sample_rate,
-                            audio.warnings,
-                            start_frame=audio.start_frame,
-                        )
-                else:
-                    check = self._speaker_guard.verify_segment(
-                        audio.samples, audio.sample_rate
-                    )
-                    sim_val = (
-                        f"{check.similarity:.3f}"
-                        if check.similarity is not None
-                        else "n/a"
-                    )
-                    speaker_note = f" speaker={check.source}({sim_val})"
-                    if not check.accepted:
-                        logging.getLogger(__name__).info(
-                            "Two-pass segment rejected by speaker guard: id=%d dur=%.2fs "
-                            "sim=%s source=%s",
-                            item.key.segment_id,
-                            audio.duration_seconds,
-                            sim_val,
-                            check.source,
-                        )
-                        self._recorder.discard(audio)
-                        if self._segment_store.mark_finalized(item.key, ""):
-                            self._release_safe_pcm()
-                        continue
+                    self._recorder.discard(audio)
+                    if self._segment_store.mark_finalized(item.key, ""):
+                        self._release_safe_pcm()
+                    continue
 
             t_refine = monotonic()
             try:
@@ -1554,24 +1568,14 @@ class VoiceSession:
                 artifact.sample_rate,
                 start_frame=rec.start_frame,
             )
-            if self._public_place_mode and self._speaker_guard is not None:
-                mask_fn = getattr(
-                    self._speaker_guard, "mask_non_primary_audio", None
-                )
-                if callable(mask_fn):
-                    masked = mask_fn(
-                        segment_audio.samples, segment_audio.sample_rate
-                    )
-                    if not masked.accepted:
-                        rec.status = rec.status.__class__.REFINING
-                        self._segment_store.mark_finalized(rec.key, "")
-                        continue
-                    if masked.kept_ratio < 0.999:
-                        segment_audio = AudioArtifact(
-                            masked.samples,
-                            segment_audio.sample_rate,
-                            start_frame=rec.start_frame,
-                        )
+            if self._public_place_mode and self._segment_preparer is not None:
+                prepared = self._segment_preparer.prepare(segment_audio)
+                if not prepared.accepted:
+                    rec.status = rec.status.__class__.REFINING
+                    self._segment_store.mark_finalized(rec.key, "")
+                    continue
+                if prepared.modified:
+                    segment_audio = prepared.audio
             try:
                 text = transcribe_segment(
                     segment_audio, self._model_id or ModelId.GPU

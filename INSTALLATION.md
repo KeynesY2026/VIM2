@@ -170,10 +170,13 @@ curl.exe -fL -o .\.models\llm-polish\Qwen3-1.7B-Q4_K_M.gguf "https://modelscope.
 
 1. **GTCRN 在线神经降噪模型**（约 523 KB，压制键盘、器皿、空调等平稳与非平稳底噪）→ `.models\gtcrn_simple.onnx`
 2. **3D-Speaker CAM++ 中文声纹模型**（约 27 MB，用于主讲人声线锁定与停顿期旁人插话过滤）→ `.models\3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx`
+3. **MossFormer2-SS-16K 双人语音分离模型**（仅 GPU 模式生效，约 228 MB，攻克 0 dB 同声重叠人声；CPU 模式不加载，关闭公共场所模式即释放显存）→ `.models\mossformer2_ss_16k.onnx`
 
 ```powershell
 curl.exe -fSL -o .\.models\gtcrn_simple.onnx "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx"
 curl.exe -fSL -o .\.models\3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+# 仅 GPU 模式可选（需要 onnxruntime-gpu 与 PyTorch CUDA 12.8 环境）：
+curl.exe -fSL -o .\.models\mossformer2_ss_16k.onnx "https://huggingface.co/iazShadow/mossformer2-ss-16k-onnx/resolve/main/mossformer2_ss_16k.onnx"
 ```
 
 放置后重启 VIM2 即可自动启用，无需安装任何新 Python 依赖。在托盘菜单点击 **“校准本人声线（5秒）”** 按悬浮条提示朗读约 5 秒，即可一次完成本人声纹录入与麦克风响度自适应校准（仅保存不可逆特征向量至用户目录 `~/.vim2/speaker_profile.json`，不写入仓库目录、不保存原始录音）。

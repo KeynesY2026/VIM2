@@ -1,0 +1,200 @@
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import dataclass
+from typing import Protocol
+
+import numpy as np
+
+from vim2.audio import AudioArtifact
+from vim2.mossformer_engine import MossFormerGpuSeparator
+from vim2.speaker_guard import SpeakerGuard
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedSegment:
+    audio: AudioArtifact
+    accepted: bool
+    modified: bool
+    similarity: float | None
+    source: str
+    kept_ratio: float = 1.0
+
+
+class SegmentAudioPreparer(Protocol):
+    def prepare(
+        self,
+        audio: AudioArtifact,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> PreparedSegment: ...
+
+    def reset_session(self) -> None: ...
+
+    def ensure_loaded(self) -> None: ...
+
+    def unload(self) -> None: ...
+
+
+class PublicPlaceSegmentPreparer:
+    """Unified Pass-2 segment audio preparer for both CPU and GPU Public-Place Mode.
+
+    - CPU mode: constructed with `separator=None` (uses SpeakerGuard masking only).
+    - GPU mode: constructed with `separator=MossFormerGpuSeparator`; separates
+      overlapping 2-speaker mixtures on CUDA and selects the primary speaker track
+      via read-only `SpeakerGuard.score_track()`. Falls back transparently to
+      SpeakerGuard masking whenever the separator is unavailable, OOMs, or no
+      speaker reference is established yet.
+    """
+
+    def __init__(
+        self,
+        speaker_guard: SpeakerGuard,
+        *,
+        separator: MossFormerGpuSeparator | None = None,
+    ) -> None:
+        self._speaker_guard = speaker_guard
+        self._separator = separator
+
+    @property
+    def speaker_guard(self) -> SpeakerGuard:
+        return self._speaker_guard
+
+    @property
+    def has_gpu_separator(self) -> bool:
+        return self._separator is not None and self._separator.is_available
+
+    def reset_session(self) -> None:
+        self._speaker_guard.reset_session()
+
+    def ensure_loaded(self) -> None:
+        self._speaker_guard.ensure_loaded()
+        if self._separator is not None and self._separator.is_available:
+            self._separator.ensure_loaded()
+
+    def unload(self) -> None:
+        self._speaker_guard.unload()
+        if self._separator is not None:
+            self._separator.unload()
+
+    def prepare(
+        self,
+        audio: AudioArtifact,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> PreparedSegment:
+        if cancel_event is not None and cancel_event.is_set():
+            return PreparedSegment(audio, False, False, None, "cancelled", 0.0)
+
+        # GPU 2-speaker separation path (only when separator available & voiceprint exists)
+        if (
+            self._separator is not None
+            and self._separator.is_available
+            and self._speaker_guard.has_reference
+            and audio.duration_seconds >= 0.8
+        ):
+            separated = self._separator.separate(audio.samples, audio.sample_rate)
+            if separated is not None:
+                return self._select_separated_track(audio, separated[0], separated[1])
+
+        # Shared CPU / fallback lightweight path
+        masked = self._speaker_guard.mask_non_primary_audio(
+            audio.samples, audio.sample_rate
+        )
+        if not masked.accepted:
+            return PreparedSegment(
+                audio=AudioArtifact(
+                    np.empty(0, dtype=np.float32),
+                    audio.sample_rate,
+                    audio.warnings,
+                    start_frame=audio.start_frame,
+                ),
+                accepted=False,
+                modified=True,
+                similarity=masked.similarity,
+                source=masked.source,
+                kept_ratio=0.0,
+            )
+        was_modified = masked.kept_ratio < 0.999
+        out_audio = (
+            AudioArtifact(
+                masked.samples,
+                audio.sample_rate,
+                audio.warnings,
+                start_frame=audio.start_frame,
+            )
+            if was_modified
+            else audio
+        )
+        return PreparedSegment(
+            audio=out_audio,
+            accepted=True,
+            modified=was_modified,
+            similarity=masked.similarity,
+            source=masked.source,
+            kept_ratio=masked.kept_ratio,
+        )
+
+    def _select_separated_track(
+        self,
+        original: AudioArtifact,
+        spk0: np.ndarray,
+        spk1: np.ndarray,
+    ) -> PreparedSegment:
+        s0 = self._speaker_guard.score_track(spk0, original.sample_rate)
+        s1 = self._speaker_guard.score_track(spk1, original.sample_rate)
+        candidates: list[tuple[float, np.ndarray, int]] = []
+        if s0 is not None:
+            candidates.append((s0, spk0, 0))
+        if s1 is not None:
+            candidates.append((s1, spk1, 1))
+
+        if not candidates:
+            # Neither track produced a valid embedding; reject silent/unusable clip.
+            return PreparedSegment(
+                audio=AudioArtifact(
+                    np.empty(0, dtype=np.float32),
+                    original.sample_rate,
+                    original.warnings,
+                    start_frame=original.start_frame,
+                ),
+                accepted=False,
+                modified=True,
+                similarity=None,
+                source="mossformer_empty",
+                kept_ratio=0.0,
+            )
+
+        best_sim, best_track, track_idx = max(candidates, key=lambda item: item[0])
+        if best_sim < self._speaker_guard.similarity_threshold:
+            return PreparedSegment(
+                audio=AudioArtifact(
+                    np.empty(0, dtype=np.float32),
+                    original.sample_rate,
+                    original.warnings,
+                    start_frame=original.start_frame,
+                ),
+                accepted=False,
+                modified=True,
+                similarity=best_sim,
+                source="mossformer_rejected",
+                kept_ratio=0.0,
+            )
+
+        out_audio = AudioArtifact(
+            best_track,
+            original.sample_rate,
+            original.warnings,
+            start_frame=original.start_frame,
+        )
+        return PreparedSegment(
+            audio=out_audio,
+            accepted=True,
+            modified=True,
+            similarity=best_sim,
+            source=f"mossformer_spk{track_idx}",
+            kept_ratio=1.0,
+        )

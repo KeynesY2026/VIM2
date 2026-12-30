@@ -35,6 +35,7 @@ from vim2.hotkey import (
     parse_hotkey,
 )
 from vim2.hotwords import HotwordRepository
+from vim2.models import ModelId
 from vim2.paths import AppPaths
 from vim2.polish import (
     LlamaServerManager,
@@ -44,6 +45,7 @@ from vim2.polish import (
 from vim2.postprocessing import create_text_postprocessor
 from vim2.preflight import PreflightChecker
 from vim2.recognizer import QwenRecognizer, TranscriptionCancelled
+from vim2.segment_audio import PublicPlaceSegmentPreparer
 from vim2.session import VoiceSession
 from vim2.speaker_guard import SpeakerGuard, SpeakerProfileStore
 from vim2.state import AppState, StateMachine
@@ -307,6 +309,14 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         profile_store=SpeakerProfileStore(paths.speaker_profile_file),
         lazy=not settings.public_place_mode,
     )
+    gpu_separator = None
+    if settings.selected_model is ModelId.GPU:
+        from vim2.mossformer_engine import MossFormerGpuSeparator
+
+        gpu_separator = MossFormerGpuSeparator(paths.separator_model_path)
+    segment_preparer = PublicPlaceSegmentPreparer(
+        speaker_guard, separator=gpu_separator
+    )
     if speaker_guard.enrolled_profile is not None:
         audio_processor.calibrate_microphone(
             noise_rms=speaker_guard.enrolled_profile.mic_noise_rms,
@@ -362,6 +372,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         public_place_mode=settings.public_place_mode,
         audio_processor=audio_processor,
         speaker_guard=speaker_guard,
+        segment_preparer=segment_preparer,
         debug_mode=settings.debug_mode,
         debug_recordings_dir=paths.debug_recordings_dir,
     )
@@ -426,6 +437,8 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             return
         cleaned_up = True
         shutdown_event.set()
+        segment_preparer.unload()
+        audio_processor.unload()
         _cleanup_desktop_runtime(
             hotkey=hotkey,
             hotword_editor=hotword_editor,
