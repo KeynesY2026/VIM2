@@ -50,6 +50,7 @@ class Settings:
     polish_device: PolishDevice = DEFAULT_POLISH_DEVICE
     polish_model: PolishModelId = DEFAULT_POLISH_MODEL
     polish_timeout_ms: int = DEFAULT_POLISH_TIMEOUT_MS
+    public_place_mode: bool = False
 
 
 class SettingsRepository:
@@ -135,6 +136,10 @@ class SettingsRepository:
         if not isinstance(normalize_numbers, bool):
             raise ValueError("normalize_numbers must be a boolean")
 
+        public_place_mode = values.get("public_place_mode", False)
+        if not isinstance(public_place_mode, bool):
+            raise ValueError("public_place_mode must be a boolean")
+
         raw_polish_device = values.get("polish_device", DEFAULT_POLISH_DEVICE)
         try:
             polish_device = PolishDevice(raw_polish_device)
@@ -194,6 +199,7 @@ class SettingsRepository:
             polish_device=polish_device,
             polish_model=polish_model,
             polish_timeout_ms=polish_timeout_ms,
+            public_place_mode=public_place_mode,
         )
 
     def save(self, settings: Settings) -> None:
@@ -229,6 +235,9 @@ class SettingsRepository:
                 "polish_model": polish_model.value,
             }
         )
+
+    def save_public_place_mode(self, enabled: bool) -> None:
+        self._update_settings({"public_place_mode": bool(enabled)})
 
     def _update_settings(self, updates: dict[str, object]) -> None:
         settings_path = (

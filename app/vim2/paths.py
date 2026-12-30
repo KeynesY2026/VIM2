@@ -28,6 +28,10 @@ class AppPaths:
     def llama_runtime_dir(self) -> Path:
         return self.runtime_dir / "llama"
 
+    @property
+    def denoiser_model_path(self) -> Path:
+        return self.models_dir / "gtcrn_simple.onnx"
+
     @classmethod
     def from_root(cls, root: Path) -> AppPaths:
         resolved = root.resolve()

@@ -68,6 +68,7 @@ def test_settings_round_trip_in_portable_config_directory(tmp_path: Path) -> Non
         "polish_device": "off",
         "polish_model": "qwen3-1.7b-q4",
         "polish_timeout_ms": 10000,
+        "public_place_mode": False,
     }
 
 
@@ -261,3 +262,33 @@ def test_invalid_tail_overlap_is_reported(
 
     with pytest.raises(ValueError, match="tail_overlap_seconds"):
         SettingsRepository(config_dir).load()
+
+
+def test_public_place_mode_defaults_false_and_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    repo = SettingsRepository(tmp_path / "config")
+    assert repo.load().public_place_mode is False
+
+    repo.save_public_place_mode(True)
+    assert repo.load().public_place_mode is True
+
+    repo.save_public_place_mode(False)
+    assert repo.load().public_place_mode is False
+
+
+def test_public_place_mode_rejects_non_bool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "settings.json").write_text(
+        json.dumps({"public_place_mode": "yes"}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="public_place_mode"):
+        SettingsRepository(config_dir).load()
+

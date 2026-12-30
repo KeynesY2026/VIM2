@@ -13,7 +13,7 @@
 | Qwen3-ASR 0.6B INT8 (CPU) | 否 | `.models\sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25` | 无 NVIDIA 显卡 |
 | Fun-ASR-Nano 2512 (GPU) | 是（4GB+） | `.models\Fun-ASR-Nano-2512-hf` | 推荐，响应更快、中英混说质量高 |
 
-两种模式共用可选的实时流式预览模型（`.models\streaming-preview-zh-en`）与 Silero VAD（`.models\silero_vad.onnx`），并可选配本地文字润色小模型（`.models\llm-polish\`，CPU 与 GPU 共用同一份 GGUF 文件）。VIM2 启动时不会自动下载模型，目录名称和层级必须与上表及第 6 节一致。
+两种模式共用可选的实时流式预览模型（`.models\streaming-preview-zh-en`）、Silero VAD（`.models\silero_vad.onnx`）、公共场所模式神经降噪模型（`.models\gtcrn_simple.onnx`，约 523 KB，缺失时自动降级为纯 DSP 处理），并可选配本地文字润色小模型（`.models\llm-polish\`，CPU 与 GPU 共用同一份 GGUF 文件）。VIM2 启动时不会自动下载模型，目录名称和层级必须与上表及第 6 节一致。
 
 ## 2. 安装 Python 3.13 x64
 
