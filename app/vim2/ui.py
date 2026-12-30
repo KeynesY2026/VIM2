@@ -61,7 +61,7 @@ STATUS_COLORS: dict[AppState, tuple[int, int, int]] = {
 
 STATUS_TOOLTIPS: dict[AppState, str] = {
     AppState.STARTING: "VIM2 · 正在启动",
-    AppState.MODEL_LOADING: "VIM2 · 正在加载模型",
+    AppState.MODEL_LOADING: "VIM2 · 正在加载识别模型",
     AppState.READY: "VIM2 · 已就绪",
     AppState.RECORDING: "VIM2 · 正在录音",
     AppState.LIVE_TRANSCRIBING: "VIM2 · 正在录音",
@@ -801,14 +801,14 @@ class DesktopView:
         self.polish_off_action.setEnabled(can_switch)
 
         self.polish_cpu_action.setText(
-            "CPU · Qwen3-1.7B" if has_1_7b else "CPU · Qwen3-1.7B（未下载模型）"
+            "CPU · Qwen3-1.7B" if has_1_7b else "CPU · Qwen3-1.7B（缺少模型）"
         )
         self.polish_cpu_action.setEnabled(can_switch and has_1_7b)
 
         if not gpu_available:
             self.polish_gpu_action.setText("GPU · Qwen3-1.7B（未检测到 CUDA）")
         elif not has_1_7b:
-            self.polish_gpu_action.setText("GPU · Qwen3-1.7B（未下载模型）")
+            self.polish_gpu_action.setText("GPU · Qwen3-1.7B（缺少模型）")
         else:
             self.polish_gpu_action.setText("GPU · Qwen3-1.7B")
         self.polish_gpu_action.setEnabled(
@@ -816,14 +816,14 @@ class DesktopView:
         )
 
         self.polish_cpu_4b_action.setText(
-            "CPU · Qwen3-4B" if has_4b else "CPU · Qwen3-4B（未下载模型）"
+            "CPU · Qwen3-4B" if has_4b else "CPU · Qwen3-4B（缺少模型）"
         )
         self.polish_cpu_4b_action.setEnabled(can_switch and has_4b)
 
         if not gpu_available:
             self.polish_gpu_4b_action.setText("GPU · Qwen3-4B（未检测到 CUDA）")
         elif not has_4b:
-            self.polish_gpu_4b_action.setText("GPU · Qwen3-4B（未下载模型）")
+            self.polish_gpu_4b_action.setText("GPU · Qwen3-4B（缺少模型）")
         else:
             self.polish_gpu_4b_action.setText("GPU · Qwen3-4B")
         self.polish_gpu_4b_action.setEnabled(
@@ -1125,20 +1125,20 @@ class DesktopView:
             )
         elif level is PublicPlaceLevel.DENOISE:
             self.overlay.set_message(
-                "公共场所模式：仅降噪",
+                "已切换：仅降噪",
                 "0 显存 · 无需声纹校准",
                 dot_color=QColor(60, 180, 75),
             )
         elif level is PublicPlaceLevel.VOICEPRINT:
             self.overlay.set_message(
-                "公共场所模式：声纹过滤",
-                "0 显存 · 降噪 + 声纹过滤旁人",
+                "已切换：声纹过滤",
+                "0 显存 · 降噪 · 声纹过滤旁人",
                 dot_color=QColor(60, 180, 75),
             )
         else:
             self.overlay.set_message(
-                "公共场所模式：强力分离（GPU）",
-                "双人语音分离 + 声纹选轨",
+                "已切换：强力分离（GPU）",
+                "双人语音分离 · 声纹选轨",
                 dot_color=QColor(60, 180, 75),
             )
         self.overlay.show_for_window()
@@ -1190,7 +1190,7 @@ class DesktopView:
         can_enroll = ready_and_idle and available
         can_clear = ready_and_idle and enrolled
         if not available:
-            self.enroll_speaker_action.setText("校准声纹（缺少声纹模型）")
+            self.enroll_speaker_action.setText("校准声纹（缺少模型）")
         elif enrolled:
             self.enroll_speaker_action.setText("重新校准声纹（已校准）")
         else:
@@ -1288,7 +1288,7 @@ class DesktopView:
         if state_changed or model_changed:
             if state is AppState.MODEL_LOADING:
                 self.overlay.set_message(
-                    "正在加载模型", MODEL_SPECS[model_id].display_name
+                    "正在加载识别模型", MODEL_SPECS[model_id].display_name
                 )
                 self.overlay.show_for_window()
             elif state is AppState.MODEL_SWITCHING:

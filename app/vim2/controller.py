@@ -686,7 +686,7 @@ class AppController:
     ) -> None:
         assert self._polish_server is not None
         self._operation_busy = True
-        self._set_view_busy("正在加载文字润色")
+        self._set_view_busy("正在加载润色模型")
         show_loading = getattr(self._view, "show_polish_loading", None)
         if show_loading is not None:
             show_loading(device, model_id, switching=not startup)

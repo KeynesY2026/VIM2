@@ -296,7 +296,7 @@ def test_tray_icon_is_16px_transparent_canvas_with_12px_state_dot() -> None:
 
 
 def test_status_tooltips_keep_v1_semantics() -> None:
-    assert STATUS_TOOLTIPS[AppState.MODEL_LOADING] == "VIM2 · 正在加载模型"
+    assert STATUS_TOOLTIPS[AppState.MODEL_LOADING] == "VIM2 · 正在加载识别模型"
     assert STATUS_TOOLTIPS[AppState.READY] == "VIM2 · 已就绪"
     assert STATUS_TOOLTIPS[AppState.RECORDING] == "VIM2 · 正在录音"
     assert STATUS_TOOLTIPS[AppState.FINALIZING] == "VIM2 · 正在识别"
