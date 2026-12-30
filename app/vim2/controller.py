@@ -502,8 +502,14 @@ class AppController:
         self._hotword_reload_pending = False
         self._submit_hotword_reload(automatic=True)
 
+    def _set_view_busy(self, label: str | None) -> None:
+        set_busy = getattr(self._view, "set_busy", None)
+        if callable(set_busy):
+            set_busy(label)
+
     def _submit_hotword_reload(self, *, automatic: bool) -> None:
         self._operation_busy = True
+        self._set_view_busy("正在加载热词")
         self._runner.submit(
             self._recognizer.reload_hotwords,
             lambda result: self._on_hotwords_reloaded(
@@ -518,6 +524,7 @@ class AppController:
         self, result: object, *, automatic: bool = False
     ) -> None:
         self._operation_busy = False
+        self._set_view_busy(None)
         if self._shutting_down or self.state is AppState.EXITING:
             return
         if not isinstance(result, HotwordSnapshot):
@@ -533,6 +540,7 @@ class AppController:
     ) -> None:
         del automatic
         self._operation_busy = False
+        self._set_view_busy(None)
         if self._shutting_down or self.state is AppState.EXITING:
             return
         self._view.show_error(
@@ -643,6 +651,7 @@ class AppController:
     ) -> None:
         assert self._polish_server is not None
         self._operation_busy = True
+        self._set_view_busy("正在加载文字润色")
         show_loading = getattr(self._view, "show_polish_loading", None)
         if show_loading is not None:
             show_loading(device, model_id, switching=not startup)
@@ -666,6 +675,7 @@ class AppController:
     ) -> None:
         del startup
         self._operation_busy = False
+        self._set_view_busy(None)
         if self._shutting_down or self.state is AppState.EXITING:
             return
         self._settings = replace(
@@ -691,6 +701,7 @@ class AppController:
     ) -> None:
         del model_id
         self._operation_busy = False
+        self._set_view_busy(None)
         if self._shutting_down or self.state is AppState.EXITING:
             return
         if self._polish_server is not None and not self._polish_server.is_running:
@@ -779,18 +790,27 @@ class AppController:
         )
         if callable(set_session_debug):
             set_session_debug(target)
+        cleared_all = True
         if not target and self._clear_debug_recordings is not None:
-            removed = self._clear_debug_recordings()
+            result = self._clear_debug_recordings()
+            if isinstance(result, tuple):
+                removed, cleared_all = int(result[0]), bool(result[1])
+            else:
+                removed = int(result)
             logger.info(
-                "Debug mode disabled; cleared %d cached debug file(s)",
+                "Debug mode disabled; cleared %d cached debug file(s) (all_cleared=%s)",
                 removed,
+                cleared_all,
             )
         self._render_debug_mode()
         show_feedback = getattr(
             self._view, "show_debug_mode_feedback", None
         )
         if callable(show_feedback):
-            show_feedback(target)
+            try:
+                show_feedback(target, cleared_all=cleared_all)
+            except TypeError:
+                show_feedback(target)
 
     def _render_debug_mode(self) -> None:
         render_fn = getattr(self._view, "render_debug_mode", None)
@@ -817,8 +837,10 @@ class AppController:
             or self._operation_busy
             or self._enroll_speaker is None
         ):
+            self._render_speaker_enrollment()
             return
         self._operation_busy = True
+        self._set_view_busy("正在校准声线")
         show_progress = getattr(
             self._view, "show_speaker_enrollment_progress", None
         )
@@ -833,6 +855,7 @@ class AppController:
     def _on_speaker_enrolled(self, result: object) -> None:
         del result
         self._operation_busy = False
+        self._set_view_busy(None)
         if self._shutting_down or self.state is AppState.EXITING:
             return
         self._render_speaker_enrollment()
@@ -845,6 +868,7 @@ class AppController:
 
     def _on_speaker_enroll_error(self, error: Exception) -> None:
         self._operation_busy = False
+        self._set_view_busy(None)
         if self._shutting_down or self.state is AppState.EXITING:
             return
         self._render_speaker_enrollment()

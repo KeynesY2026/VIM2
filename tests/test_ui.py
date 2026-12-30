@@ -296,10 +296,10 @@ def test_tray_icon_is_16px_transparent_canvas_with_12px_state_dot() -> None:
 
 
 def test_status_tooltips_keep_v1_semantics() -> None:
-    assert STATUS_TOOLTIPS[AppState.MODEL_LOADING] == "VIM2 - Loading"
-    assert STATUS_TOOLTIPS[AppState.READY] == "VIM2 - Ready"
-    assert STATUS_TOOLTIPS[AppState.RECORDING] == "VIM2 - Recording"
-    assert STATUS_TOOLTIPS[AppState.FINALIZING] == "VIM2 - Processing"
+    assert STATUS_TOOLTIPS[AppState.MODEL_LOADING] == "VIM2 · 正在加载模型"
+    assert STATUS_TOOLTIPS[AppState.READY] == "VIM2 · 已就绪"
+    assert STATUS_TOOLTIPS[AppState.RECORDING] == "VIM2 · 正在录音"
+    assert STATUS_TOOLTIPS[AppState.FINALIZING] == "VIM2 · 正在识别"
 
 
 def test_only_ready_state_allows_model_switching() -> None:
@@ -544,7 +544,7 @@ def test_tray_menu_reflects_state_and_selected_model() -> None:
 
     view.render_state(AppState.READY, model_id=ModelId.GPU)
 
-    assert view.tray.toolTip() == "VIM2 - Ready"
+    assert view.tray.toolTip() == "VIM2 · 已就绪"
     assert "开始录音" not in [
         action.text() for action in view.menu.actions()
     ]
@@ -615,8 +615,8 @@ def test_tray_menu_supports_cpu_model() -> None:
 
     view.render_state(AppState.READY, model_id=ModelId.CPU)
 
-    assert view.model_menu.title() == "模型：Qwen3-ASR 0.6B INT8 (CPU)"
-    assert view.cpu_model_action.text() == "CPU：Qwen3-ASR 0.6B INT8"
+    assert view.model_menu.title() == "识别模型：CPU"
+    assert view.cpu_model_action.text() == "CPU · Qwen3-ASR 0.6B INT8"
     assert view.cpu_model_action.isChecked()
     assert not view.gpu_model_action.isChecked()
 
@@ -796,16 +796,17 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
     _app()
     view = DesktopView()
 
-    assert view.public_place_mode_action.text() == "公共场所模式（轻声优先）"
+    assert view.public_place_mode_action.text() == "公共场所模式"
     assert view.public_place_mode_action.isCheckable()
     assert not view.public_place_mode_action.isChecked()
+    assert view.debug_mode_action.text() == "调试模式"
 
     view.render_state(AppState.READY, ModelId.CPU)
     assert view.public_place_mode_action.isEnabled()
 
     view.render_public_place_mode(True)
     assert view.public_place_mode_action.isChecked()
-    assert "公共场所模式" in view.tray.toolTip()
+    assert view.tray.toolTip() == "VIM2 · 已就绪 · 公共场所模式"
 
     view.overlay.set_recording(preview="测试")
     assert view.overlay.status_text == "轻声录音"
@@ -814,7 +815,7 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
 
     view.render_state(AppState.RECORDING, ModelId.CPU)
     assert not view.public_place_mode_action.isEnabled()
-    assert "公共场所模式" in view.tray.toolTip()
+    assert view.tray.toolTip() == "VIM2 · 正在录音 · 公共场所模式"
 
     view.render_public_place_mode(False)
     view.overlay.set_recording(preview="测试")
@@ -823,14 +824,24 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
 
     view.render_state(AppState.READY, ModelId.CPU)
     view.render_speaker_enrollment(enrolled=False, available=True)
-    assert view.enroll_speaker_action.text() == "本人声线校准（5秒）"
-    assert view.enroll_speaker_action.isCheckable()
-    assert not view.enroll_speaker_action.isChecked()
+    assert view.speaker_menu.title() == "声线校准：未校准"
+    assert view.enroll_speaker_action.text() == "校准声线"
     assert view.enroll_speaker_action.isEnabled()
+    assert not view.clear_speaker_action.isEnabled()
 
     view.render_speaker_enrollment(enrolled=True, available=True)
-    assert view.enroll_speaker_action.text() == "本人声线已校准（再次点击清除）"
-    assert view.enroll_speaker_action.isChecked()
-    assert view.enroll_speaker_action.isEnabled()
+    assert view.speaker_menu.title() == "声线校准：已校准"
+    assert view.enroll_speaker_action.text() == "重新校准声线"
+    assert view.clear_speaker_action.isEnabled()
+
+    # Busy state while READY disables config actions and updates tooltip
+    view.set_busy("正在校准声线")
+    assert view.tray.toolTip() == "VIM2 · 正在校准声线"
+    assert not view.public_place_mode_action.isEnabled()
+    assert not view.enroll_speaker_action.isEnabled()
+    assert not view.debug_mode_action.isEnabled()
+    view.set_busy(None)
+    assert view.tray.toolTip() == "VIM2 · 已就绪"
+    assert view.public_place_mode_action.isEnabled()
     view.overlay.close()
 

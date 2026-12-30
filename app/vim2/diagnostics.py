@@ -99,6 +99,15 @@ def clear_debug_recordings(directory: Path) -> int:
     return removed
 
 
+def has_debug_recordings(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    return any(
+        any(directory.glob(pattern))
+        for pattern in ("*-raw.wav", "*-meta.json")
+    )
+
+
 def write_failure_case(
     destination: Path, audio: AudioArtifact, details: dict[str, object],
 ) -> None:

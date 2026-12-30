@@ -27,7 +27,7 @@ from vim2.audio_frontend import PublicPlaceAudioProcessor
 from vim2.clipboard import NativeWindowsApi, WindowsClipboardPaster
 from vim2.config import Settings, SettingsRepository
 from vim2.controller import AppController
-from vim2.diagnostics import clear_debug_recordings
+from vim2.diagnostics import clear_debug_recordings, has_debug_recordings
 from vim2.foreground import ForegroundWindowTracker
 from vim2.hotkey import (
     HotkeyDispatcher,
@@ -385,8 +385,9 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             speaker_guard.has_enrolled_profile,
             speaker_guard.is_available,
         ),
-        clear_debug_recordings=lambda: clear_debug_recordings(
-            paths.debug_recordings_dir
+        clear_debug_recordings=lambda: (
+            clear_debug_recordings(paths.debug_recordings_dir),
+            not has_debug_recordings(paths.debug_recordings_dir),
         ),
     )
     hotword_editor.changed.connect(controller.hotwords_file_changed)

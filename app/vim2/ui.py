@@ -18,8 +18,7 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
 )
-from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QPixmap
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -60,16 +59,16 @@ STATUS_COLORS: dict[AppState, tuple[int, int, int]] = {
 }
 
 STATUS_TOOLTIPS: dict[AppState, str] = {
-    AppState.STARTING: "VIM2 - Loading",
-    AppState.MODEL_LOADING: "VIM2 - Loading",
-    AppState.READY: "VIM2 - Ready",
-    AppState.RECORDING: "VIM2 - Recording",
-    AppState.LIVE_TRANSCRIBING: "VIM2 - Recording",
-    AppState.FINALIZING: "VIM2 - Processing",
-    AppState.RETRY_PENDING: "VIM2 - Processing failed",
-    AppState.MODEL_SWITCHING: "VIM2 - Loading",
-    AppState.ERROR: "VIM2 - Error",
-    AppState.EXITING: "VIM2 - Exiting",
+    AppState.STARTING: "VIM2 · 正在启动",
+    AppState.MODEL_LOADING: "VIM2 · 正在加载模型",
+    AppState.READY: "VIM2 · 已就绪",
+    AppState.RECORDING: "VIM2 · 正在录音",
+    AppState.LIVE_TRANSCRIBING: "VIM2 · 正在录音",
+    AppState.FINALIZING: "VIM2 · 正在识别",
+    AppState.RETRY_PENDING: "VIM2 · 识别失败，等待处理",
+    AppState.MODEL_SWITCHING: "VIM2 · 正在切换模型",
+    AppState.ERROR: "VIM2 · 发生错误",
+    AppState.EXITING: "VIM2 · 正在退出",
 }
 
 
@@ -445,27 +444,33 @@ class DesktopView:
         self.tray = QSystemTrayIcon()
         self._last_tray_message: tuple[str, float] | None = None
         self.menu = QMenu()
-        self.model_menu = self.menu.addMenu("模型：待加载")
+        self.model_menu = self.menu.addMenu("识别模型：待加载")
         self.polish_menu = self.menu.addMenu("文字润色：关闭")
         self.microphone_menu = self.menu.addMenu("麦克风：待检测")
         self._recorder: AudioRecorder | None = None
         self._microphone_selection_enabled = False
+        self._busy_label: str | None = None
         self._polish_gpu_availability_provider: (
             Callable[[], bool] | None
         ) = None
         self._rendered_polish_device = DEFAULT_POLISH_DEVICE
         self._rendered_polish_model = DEFAULT_POLISH_MODEL
+        self._model_action_group = QActionGroup(self.model_menu)
+        self._model_action_group.setExclusive(True)
         self.cpu_model_action = QAction(
-            "CPU：Qwen3-ASR 0.6B INT8", self.model_menu
+            "CPU · Qwen3-ASR 0.6B INT8", self.model_menu
         )
         self.gpu_model_action = QAction(
-            "GPU：Fun-ASR-Nano 2512", self.model_menu
+            "GPU · Fun-ASR-Nano 2512", self.model_menu
         )
         for action in (
             self.cpu_model_action,
             self.gpu_model_action,
         ):
             action.setCheckable(True)
+            self._model_action_group.addAction(action)
+        self._polish_action_group = QActionGroup(self.polish_menu)
+        self._polish_action_group.setExclusive(True)
         self.polish_off_action = QAction("关闭", self.polish_menu)
         self.polish_cpu_action = QAction("CPU", self.polish_menu)
         self.polish_gpu_action = QAction("GPU", self.polish_menu)
@@ -475,41 +480,46 @@ class DesktopView:
             self.polish_gpu_action,
         ):
             action.setCheckable(True)
+            self._polish_action_group.addAction(action)
         self.polish_off_action.setChecked(True)
+        self._microphone_action_group = QActionGroup(self.microphone_menu)
+        self._microphone_action_group.setExclusive(True)
         self._rendered_public_place_mode = False
         self._rendered_debug_mode = False
         self._rendered_speaker_enrolled = False
         self._rendered_speaker_available = False
-        self.public_place_mode_action = QAction("公共场所模式（轻声优先）")
+        self.public_place_mode_action = QAction("公共场所模式")
         self.public_place_mode_action.setCheckable(True)
         self.public_place_mode_action.setChecked(False)
         self.public_place_mode_action.setEnabled(False)
-        self.enroll_speaker_action = QAction("本人声线校准（5秒）")
-        self.enroll_speaker_action.setCheckable(True)
-        self.enroll_speaker_action.setChecked(False)
+        self.speaker_menu = QMenu("声线校准：未校准", self.menu)
+        self.enroll_speaker_action = QAction("校准声线", self.speaker_menu)
         self.enroll_speaker_action.setEnabled(False)
-        self.debug_mode_action = QAction("调试模式（保存最近100条录音）")
+        self.clear_speaker_action = QAction("清除声线", self.speaker_menu)
+        self.clear_speaker_action.setEnabled(False)
+        self.speaker_menu.addAction(self.enroll_speaker_action)
+        self.speaker_menu.addAction(self.clear_speaker_action)
+        self.debug_mode_action = QAction("调试模式")
         self.debug_mode_action.setCheckable(True)
         self.debug_mode_action.setChecked(False)
         self.debug_mode_action.setEnabled(False)
         self.open_hotwords_action = QAction("打开热词文件")
         self.reload_hotwords_action = QAction("重新加载热词")
-        self.about_action = QAction("关于")
-        self.exit_action = QAction("退出")
+        self.about_action = QAction("关于 VIM2")
+        self.exit_action = QAction("退出 VIM2")
 
         self.model_menu.addAction(self.cpu_model_action)
-        self.model_menu.addSeparator()
         self.model_menu.addAction(self.gpu_model_action)
         self.polish_menu.addAction(self.polish_off_action)
         self.polish_menu.addAction(self.polish_cpu_action)
         self.polish_menu.addAction(self.polish_gpu_action)
-        self.menu.addAction(self.public_place_mode_action)
-        self.menu.addAction(self.enroll_speaker_action)
         self.menu.addSeparator()
-        self.menu.addAction(self.debug_mode_action)
+        self.menu.addAction(self.public_place_mode_action)
+        self.menu.addMenu(self.speaker_menu)
         self.menu.addSeparator()
         self.menu.addAction(self.open_hotwords_action)
         self.menu.addAction(self.reload_hotwords_action)
+        self.menu.addAction(self.debug_mode_action)
         self.menu.addSeparator()
         self.menu.addAction(self.about_action)
         self.menu.addAction(self.exit_action)
@@ -577,9 +587,14 @@ class DesktopView:
             )(bool(checked))
         )
         self.enroll_speaker_action.triggered.connect(
-            lambda checked=False: getattr(
-                controller, "toggle_speaker_voice", lambda _v: None
-            )(bool(checked))
+            lambda: getattr(
+                controller, "enroll_speaker_voice", lambda: None
+            )()
+        )
+        self.clear_speaker_action.triggered.connect(
+            lambda: getattr(
+                controller, "clear_speaker_voice", lambda: None
+            )()
         )
         self.debug_mode_action.triggered.connect(
             lambda checked=False: getattr(
@@ -646,8 +661,11 @@ class DesktopView:
             )
 
         can_switch = (
-            self._rendered_state is AppState.READY
-            or self._rendered_state is None
+            (
+                self._rendered_state is AppState.READY
+                or self._rendered_state is None
+            )
+            and self._busy_label is None
         )
         self.polish_off_action.setChecked(device is PolishDevice.OFF)
         self.polish_cpu_action.setChecked(device is PolishDevice.CPU)
@@ -655,7 +673,7 @@ class DesktopView:
         self.polish_off_action.setEnabled(can_switch)
         self.polish_cpu_action.setEnabled(can_switch)
         self.polish_gpu_action.setText(
-            "GPU" if gpu_available else "GPU（未检测到 CUDA 后端）"
+            "GPU" if gpu_available else "GPU（未检测到 CUDA）"
         )
         self.polish_gpu_action.setEnabled(can_switch and gpu_available)
 
@@ -788,11 +806,14 @@ class DesktopView:
         name = current.name if current is not None else "不可用"
         self.microphone_menu.setTitle(f"麦克风：{name}")
         # Do not enumerate or reinitialize PortAudio while a stream is open.
+        for existing in list(self._microphone_action_group.actions()):
+            self._microphone_action_group.removeAction(existing)
         self.microphone_menu.clear()
         default_action = self.microphone_menu.addAction("跟随 Windows 默认")
         default_action.setCheckable(True)
         default_action.setChecked(recorder.follows_default)
         default_action.setEnabled(self._microphone_selection_enabled)
+        self._microphone_action_group.addAction(default_action)
         default_action.triggered.connect(lambda: self._select_microphone(None))
         if not self._microphone_selection_enabled:
             return
@@ -805,6 +826,7 @@ class DesktopView:
                 and current is not None
                 and device.key == current.key
             )
+            self._microphone_action_group.addAction(action)
             action.triggered.connect(
                 lambda _checked=False, selected=device: self._select_microphone(selected)
             )
@@ -820,10 +842,43 @@ class DesktopView:
         self._render_microphones()
 
     def _tooltip_for_state(self, state: AppState) -> str:
-        base = STATUS_TOOLTIPS[state]
+        if self._busy_label is not None and state is AppState.READY:
+            base = f"VIM2 · {self._busy_label}"
+        else:
+            base = STATUS_TOOLTIPS[state]
         if self._rendered_public_place_mode:
-            return f"{base}（公共场所模式）"
+            return f"{base} · 公共场所模式"
         return base
+
+    def set_busy(self, label: str | None) -> None:
+        if label == self._busy_label:
+            return
+        self._busy_label = label
+        self._sync_interactive_controls()
+        state = self._rendered_state or AppState.STARTING
+        tooltip = self._tooltip_for_state(state)
+        if tooltip != self._rendered_tooltip:
+            self.tray.setToolTip(tooltip)
+            self._rendered_tooltip = tooltip
+
+    def _sync_interactive_controls(self) -> None:
+        state = self._rendered_state or AppState.STARTING
+        capabilities = UiCapabilities.for_state(state)
+        can_configure = capabilities.can_switch_model and self._busy_label is None
+        self.model_menu.setEnabled(can_configure)
+        self.polish_menu.setEnabled(can_configure)
+        for action in (self.cpu_model_action, self.gpu_model_action):
+            action.setEnabled(can_configure)
+        self.public_place_mode_action.setEnabled(can_configure)
+        self.debug_mode_action.setEnabled(can_configure)
+        self.reload_hotwords_action.setEnabled(can_configure)
+        self._microphone_selection_enabled = can_configure
+        self._render_microphones()
+        self._refresh_polish_menu()
+        self.render_speaker_enrollment(
+            enrolled=self._rendered_speaker_enrolled,
+            available=self._rendered_speaker_available,
+        )
 
     def render_public_place_mode(self, enabled: bool) -> None:
         self._rendered_public_place_mode = bool(enabled)
@@ -843,7 +898,7 @@ class DesktopView:
         if enabled:
             self.overlay.set_message(
                 "已开启公共场所模式",
-                "轻声优先 · 屏蔽响亮声",
+                "优先识别轻声",
                 dot_color=QColor(60, 180, 75),
             )
         else:
@@ -859,20 +914,28 @@ class DesktopView:
         self._rendered_debug_mode = bool(enabled)
         self.debug_mode_action.setChecked(self._rendered_debug_mode)
 
-    def show_debug_mode_feedback(self, enabled: bool) -> None:
+    def show_debug_mode_feedback(
+        self, enabled: bool, *, cleared_all: bool = True
+    ) -> None:
         self._polish_feedback_timer.stop()
         self._polish_feedback_pending = True
         if enabled:
             self.overlay.set_message(
                 "已开启调试模式",
-                "自动保留最近 100 条录音与日志",
+                "本机保留最近 100 条录音及相关信息",
+                dot_color=QColor(60, 180, 75),
+            )
+        elif cleared_all:
+            self.overlay.set_message(
+                "已关闭调试模式",
+                "缓存已清除",
                 dot_color=QColor(60, 180, 75),
             )
         else:
             self.overlay.set_message(
-                "已关闭调试模式",
-                "已清空全部缓存录音",
-                dot_color=QColor(60, 180, 75),
+                "调试模式已关闭",
+                "部分缓存未能删除，请检查缓存目录",
+                dot_color=QColor(230, 180, 30),
             )
         self.overlay.show_for_window()
         self._polish_feedback_timer.start()
@@ -882,17 +945,21 @@ class DesktopView:
     ) -> None:
         self._rendered_speaker_enrolled = bool(enrolled)
         self._rendered_speaker_available = bool(available)
-        can_operate = self._rendered_state is AppState.READY
-        if not available:
-            self.enroll_speaker_action.setText("本人声线校准（缺少声纹模型）")
-        elif enrolled:
-            self.enroll_speaker_action.setText("本人声线已校准（再次点击清除）")
-        else:
-            self.enroll_speaker_action.setText("本人声线校准（5秒）")
-        self.enroll_speaker_action.setChecked(self._rendered_speaker_enrolled)
-        self.enroll_speaker_action.setEnabled(
-            can_operate and (available or enrolled)
+        can_operate = (
+            self._rendered_state is AppState.READY and self._busy_label is None
         )
+        if not available and not enrolled:
+            self.speaker_menu.setTitle("声线校准：不可用")
+            self.enroll_speaker_action.setText("缺少声纹模型")
+        elif enrolled:
+            self.speaker_menu.setTitle("声线校准：已校准")
+            self.enroll_speaker_action.setText("重新校准声线")
+        else:
+            self.speaker_menu.setTitle("声线校准：未校准")
+            self.enroll_speaker_action.setText("校准声线")
+        self.speaker_menu.setEnabled(can_operate and (available or enrolled))
+        self.enroll_speaker_action.setEnabled(can_operate and available)
+        self.clear_speaker_action.setEnabled(can_operate and enrolled)
 
     def show_speaker_enrollment_progress(self) -> None:
         self._polish_feedback_timer.stop()
@@ -933,30 +1000,16 @@ class DesktopView:
         if tooltip != self._rendered_tooltip:
             self.tray.setToolTip(tooltip)
             self._rendered_tooltip = tooltip
-        if state_changed:
-            capabilities = UiCapabilities.for_state(state)
-            self.model_menu.setEnabled(capabilities.can_switch_model)
-            self.polish_menu.setEnabled(capabilities.can_switch_model)
-            self.public_place_mode_action.setEnabled(
-                capabilities.can_switch_model
-            )
-            self.debug_mode_action.setEnabled(
-                capabilities.can_switch_model
-            )
-            for action in (
-                self.cpu_model_action,
-                self.gpu_model_action,
-            ):
-                action.setEnabled(capabilities.can_switch_model)
-            self.reload_hotwords_action.setEnabled(state is AppState.READY)
-            self._microphone_selection_enabled = state is AppState.READY
         if model_changed:
-            self.model_menu.setTitle(
-                f"模型：{MODEL_SPECS[model_id].display_name}"
-            )
+            short_model = "CPU" if model_id is ModelId.CPU else "GPU"
+            self.model_menu.setTitle(f"识别模型：{short_model}")
             self.cpu_model_action.setChecked(model_id is ModelId.CPU)
             self.gpu_model_action.setChecked(model_id is ModelId.GPU)
-        self._render_microphones()
+        if state_changed:
+            self._rendered_state = state
+            self._sync_interactive_controls()
+        else:
+            self._render_microphones()
 
         if state_changed or model_changed:
             if state is AppState.MODEL_LOADING:
@@ -977,12 +1030,6 @@ class DesktopView:
                     self.overlay.fade_out()
         self._rendered_state = state
         self._rendered_model = model_id
-        if state_changed:
-            self._refresh_polish_menu()
-            self.render_speaker_enrollment(
-                enrolled=self._rendered_speaker_enrolled,
-                available=self._rendered_speaker_available,
-            )
 
     def start_recording_timers(
         self,

@@ -498,7 +498,7 @@ def test_desktop_view_polish_menu_reflects_availability_and_selection() -> None:
         assert view.polish_menu.title() == "文字润色：CPU · Qwen3-1.7B"
         assert view.polish_cpu_action.isChecked()
         assert not view.polish_gpu_action.isEnabled()
-        assert "未检测到 CUDA 后端" in view.polish_gpu_action.text()
+        assert "未检测到 CUDA" in view.polish_gpu_action.text()
     finally:
         view.overlay.close()
 
