@@ -559,6 +559,70 @@ def test_join_segment_texts_cleans_boundary_periods_without_dropping_words():
     )
 
 
+def test_streaming_preview_engine_switches_vad_threshold_for_public_place_mode(
+    tmp_path,
+) -> None:
+    from types import SimpleNamespace
+
+    from vim2.streaming_preview import (
+        NORMAL_VAD_THRESHOLD,
+        PUBLIC_PLACE_VAD_THRESHOLD,
+        StreamingPreviewEngine,
+    )
+
+    vad_file = tmp_path / "silero_vad.onnx"
+    vad_file.write_bytes(b"fake")
+    created_thresholds: list[float] = []
+
+    class _FakeVadConfig:
+        def __init__(self) -> None:
+            self.silero_vad = SimpleNamespace(
+                model="",
+                threshold=0.0,
+                min_silence_duration=0.0,
+                min_speech_duration=0.0,
+                window_size=0,
+                max_speech_duration=0.0,
+            )
+            self.sample_rate = 16_000
+            self.num_threads = 1
+            self.provider = "cpu"
+
+    class _FakeVad:
+        def reset(self) -> None:
+            pass
+
+    def _create_vad(cfg, buffer_size_in_seconds=60):
+        del buffer_size_in_seconds
+        created_thresholds.append(cfg.silero_vad.threshold)
+        return _FakeVad()
+
+    fake_sherpa = SimpleNamespace(
+        VadModelConfig=_FakeVadConfig,
+        VoiceActivityDetector=_create_vad,
+    )
+    engine = StreamingPreviewEngine(
+        preview_model_dir=None,
+        vad_model_path=vad_file,
+        sherpa_module=fake_sherpa,
+    )
+    engine.load()
+    assert engine.vad_threshold == NORMAL_VAD_THRESHOLD
+    assert created_thresholds == [NORMAL_VAD_THRESHOLD]
+
+    engine.set_public_place_mode(True)
+    assert engine.vad_threshold == PUBLIC_PLACE_VAD_THRESHOLD
+    assert created_thresholds == [NORMAL_VAD_THRESHOLD, PUBLIC_PLACE_VAD_THRESHOLD]
+
+    engine.set_public_place_mode(True)
+    assert len(created_thresholds) == 2
+
+    engine.set_public_place_mode(False)
+    assert engine.vad_threshold == NORMAL_VAD_THRESHOLD
+    assert created_thresholds[-1] == NORMAL_VAD_THRESHOLD
+
+
+
 def test_finalized_segments_preserve_legitimate_repeated_words():
     from vim2.two_pass import SegmentSpan
 

@@ -9,6 +9,9 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+NORMAL_VAD_THRESHOLD = 0.25
+PUBLIC_PLACE_VAD_THRESHOLD = 0.15
+
 
 @dataclass(frozen=True, slots=True)
 class PreviewStep:
@@ -38,11 +41,34 @@ class StreamingPreviewEngine:
         self._stream: Any | None = None
         self._vad: Any | None = None
         self._vad_window_size = 512
+        self._vad_threshold = NORMAL_VAD_THRESHOLD
         self._vad_pending = np.empty(0, dtype=np.float32)
 
     @property
     def is_loaded(self) -> bool:
         return self._recognizer is not None or self._vad is not None
+
+    @property
+    def vad_threshold(self) -> float:
+        return self._vad_threshold
+
+    def set_public_place_mode(self, enabled: bool) -> None:
+        target = PUBLIC_PLACE_VAD_THRESHOLD if enabled else NORMAL_VAD_THRESHOLD
+        if target == self._vad_threshold:
+            return
+        self._vad_threshold = target
+        if (
+            self._sherpa is not None
+            and self._vad_model_path is not None
+            and self._vad_model_path.is_file()
+        ):
+            self._vad = self._create_vad(target)
+            self._vad_pending = np.empty(0, dtype=np.float32)
+            logger.info(
+                "Pass-1 Silero VAD threshold updated: threshold=%.2f public_place=%s",
+                target,
+                enabled,
+            )
 
     def load(self) -> None:
         if self._sherpa is None:
@@ -80,22 +106,26 @@ class StreamingPreviewEngine:
                 )
 
         if self._vad_model_path is not None and self._vad_model_path.is_file():
-            vad_config = sherpa.VadModelConfig()
-            vad_config.silero_vad.model = str(self._vad_model_path)
-            vad_config.silero_vad.threshold = 0.25
-            # Keep Silero internal silence hysteresis minimal so UtteranceSegmenter
-            # is the single source of truth for pause duration (no double-counting).
-            vad_config.silero_vad.min_silence_duration = 0.10
-            vad_config.silero_vad.min_speech_duration = 0.08
-            vad_config.silero_vad.window_size = self._vad_window_size
-            vad_config.silero_vad.max_speech_duration = 18.0
-            vad_config.sample_rate = self._sample_rate
-            vad_config.num_threads = 1
-            vad_config.provider = "cpu"
-            self._vad = sherpa.VoiceActivityDetector(
-                vad_config, buffer_size_in_seconds=60
-            )
+            self._vad = self._create_vad(self._vad_threshold)
             logger.info("Pass-1 Silero VAD loaded: %s", self._vad_model_path)
+
+    def _create_vad(self, threshold: float) -> Any:
+        assert self._sherpa is not None and self._vad_model_path is not None
+        vad_config = self._sherpa.VadModelConfig()
+        vad_config.silero_vad.model = str(self._vad_model_path)
+        vad_config.silero_vad.threshold = threshold
+        # Keep Silero internal silence hysteresis minimal so UtteranceSegmenter
+        # is the single source of truth for pause duration (no double-counting).
+        vad_config.silero_vad.min_silence_duration = 0.10
+        vad_config.silero_vad.min_speech_duration = 0.08
+        vad_config.silero_vad.window_size = self._vad_window_size
+        vad_config.silero_vad.max_speech_duration = 18.0
+        vad_config.sample_rate = self._sample_rate
+        vad_config.num_threads = 1
+        vad_config.provider = "cpu"
+        return self._sherpa.VoiceActivityDetector(
+            vad_config, buffer_size_in_seconds=60
+        )
 
     def reset_utterance(self) -> None:
         if self._recognizer is not None and self._stream is not None:
