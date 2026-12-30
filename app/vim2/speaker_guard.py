@@ -288,8 +288,8 @@ class SpeakerGuard:
         samples: np.ndarray,
         sample_rate: int = 16_000,
         *,
-        window_seconds: float = 1.2,
-        hop_seconds: float = 0.6,
+        window_seconds: float = 1.0,
+        hop_seconds: float = 0.4,
     ) -> SpeakerMaskResult:
         """Mask out non-primary-speaker windows inside a longer mixed segment.
 
@@ -365,7 +365,13 @@ class SpeakerGuard:
                 f"{source_prefix}_rejected",
             )
 
-        raw_mask = (keep_votes > 0.0).astype(np.float32)
+        # Use majority vote across overlapping windows so a single boundary window
+        # overlapping 0.4s of primary speech does not pull in 0.6s of bystander bleed.
+        raw_mask = (
+            (keep_votes * 2.0 >= total_votes) & (keep_votes > 0.0)
+        ).astype(np.float32)
+        if float(np.sum(raw_mask)) == 0.0:
+            raw_mask = (keep_votes > 0.0).astype(np.float32)
         kept_ratio = float(np.mean(raw_mask))
         mean_kept_sim = float(np.mean(kept_sims))
 
