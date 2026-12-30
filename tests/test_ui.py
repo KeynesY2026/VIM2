@@ -815,9 +815,23 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
     assert view.tray.toolTip() == "VIM2 · 已就绪 · 公共场所模式（声纹过滤）"
 
     view.overlay.set_recording(preview="测试")
-    assert view.overlay.status_text == "轻声录音"
+    assert view.overlay.status_text == "声纹录音"
     view.overlay.set_two_pass_preview("一", "二", "三")
-    assert view.overlay.status_text == "轻声录音"
+    assert view.overlay.status_text == "声纹录音"
+
+    view.render_public_place_level(PublicPlaceLevel.DENOISE)
+    view.overlay.set_recording(preview="测试")
+    assert view.overlay.status_text == "降噪录音"
+
+    view.render_public_place_level(
+        PublicPlaceLevel.SEPARATION, separation_available=True
+    )
+    view.overlay.set_recording(preview="测试")
+    assert view.overlay.status_text == "分离录音"
+
+    view.render_public_place_level(
+        PublicPlaceLevel.VOICEPRINT, separation_available=False
+    )
 
     view.render_state(AppState.RECORDING, ModelId.CPU)
     assert not view.public_place_menu.isEnabled()

@@ -187,7 +187,7 @@ class VoiceOverlay(QWidget):
         layout.addWidget(self._preview, 1)
 
         self.current_preview = ""
-        self._public_place_mode = False
+        self._public_place_level = PublicPlaceLevel.OFF
         self._pulse_phase = 0.0
         self._pulse_timer = QTimer(self)
         self._pulse_timer.setInterval(50)
@@ -213,11 +213,23 @@ class VoiceOverlay(QWidget):
     def status_text(self) -> str:
         return self._status.text()
 
+    _RECORDING_STATUS_LABELS: dict[PublicPlaceLevel, str] = {
+        PublicPlaceLevel.OFF: "正在录音",
+        PublicPlaceLevel.DENOISE: "降噪录音",
+        PublicPlaceLevel.VOICEPRINT: "声纹录音",
+        PublicPlaceLevel.SEPARATION: "分离录音",
+    }
+
+    def set_public_place_level(self, level: PublicPlaceLevel) -> None:
+        self._public_place_level = level
+
     def set_public_place_mode(self, enabled: bool) -> None:
-        self._public_place_mode = bool(enabled)
+        self._public_place_level = (
+            PublicPlaceLevel.VOICEPRINT if enabled else PublicPlaceLevel.OFF
+        )
 
     def _recording_status_text(self) -> str:
-        return "轻声录音" if self._public_place_mode else "正在录音"
+        return self._RECORDING_STATUS_LABELS[self._public_place_level]
 
     def set_recording(self, *, preview: str) -> None:
         self.current_preview = preview
@@ -968,7 +980,7 @@ class DesktopView:
             if self._rendered_separation_available
             else "强力分离（仅 GPU 可用）"
         )
-        self.overlay.set_public_place_mode(self._rendered_public_place_mode)
+        self.overlay.set_public_place_level(level)
         self._sync_interactive_controls()
         state = self._rendered_state or AppState.STARTING
         tooltip = self._tooltip_for_state(state)
