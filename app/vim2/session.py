@@ -699,7 +699,11 @@ class VoiceSession:
         self._segmenter.reset()
         self._pass1_cursor = 0
         self._last_pass1_text = ""
-        self._pass1_speaker_blocked = False
+        self._pass1_speaker_blocked = bool(
+            self._public_place_mode
+            and self._speaker_guard is not None
+            and getattr(self._speaker_guard, "has_enrolled_profile", False)
+        )
         self._pass1_last_speaker_check_frame = 0
         self._two_pass_session_id = self._segment_store.start_session()
         self._processed_buffer.reset()
@@ -835,7 +839,11 @@ class VoiceSession:
             )
             if span is not None:
                 self._last_pass1_text = ""
-                self._pass1_speaker_blocked = False
+                self._pass1_speaker_blocked = bool(
+                    self._public_place_mode
+                    and self._speaker_guard is not None
+                    and getattr(self._speaker_guard, "has_enrolled_profile", False)
+                )
                 self._pass1_last_speaker_check_frame = span.end_frame
                 if preview_engine is not None:
                     preview_engine.reset_utterance()
@@ -863,7 +871,9 @@ class VoiceSession:
             return
         active_start = self._segmenter.active_start_frame
         if active_start is None:
-            self._pass1_speaker_blocked = False
+            self._pass1_speaker_blocked = bool(
+                getattr(self._speaker_guard, "has_enrolled_profile", False)
+            )
             return
         check_interval = int(sample_rate * 0.5)
         min_window = int(sample_rate * 0.6)
