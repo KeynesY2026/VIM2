@@ -7,6 +7,7 @@ temp/
 *benchmark-smoke*.json
 runtime/
 config/hotwords.txt
+config/speaker_profile.json
 local-test-data/
 *.egg-info/
 ARCHIVE/
