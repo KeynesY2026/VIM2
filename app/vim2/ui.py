@@ -1003,11 +1003,17 @@ class DesktopView:
         self.public_place_separation_action.setChecked(
             level is PublicPlaceLevel.SEPARATION
         )
-        self.public_place_separation_action.setText(
-            "强力分离（GPU）"
-            if self._rendered_separation_available
-            else "强力分离（仅 GPU 可用）"
+        self.public_place_voiceprint_action.setText(
+            "声纹过滤"
+            if self._rendered_speaker_enrolled
+            else "声纹过滤（需先校准）"
         )
+        if not self._rendered_separation_available:
+            self.public_place_separation_action.setText("强力分离（仅 GPU 可用）")
+        elif self._rendered_speaker_enrolled:
+            self.public_place_separation_action.setText("强力分离（GPU）")
+        else:
+            self.public_place_separation_action.setText("强力分离（GPU，需先校准）")
         self.overlay.set_public_place_level(level)
         self._sync_interactive_controls()
         state = self._rendered_state or AppState.STARTING
@@ -1104,6 +1110,15 @@ class DesktopView:
             self.enroll_speaker_action.setText("校准声纹")
         self.enroll_speaker_action.setEnabled(can_enroll)
         self.clear_speaker_action.setEnabled(can_clear)
+        self.public_place_voiceprint_action.setText(
+            "声纹过滤" if enrolled else "声纹过滤（需先校准）"
+        )
+        if not self._rendered_separation_available:
+            self.public_place_separation_action.setText("强力分离（仅 GPU 可用）")
+        elif enrolled:
+            self.public_place_separation_action.setText("强力分离（GPU）")
+        else:
+            self.public_place_separation_action.setText("强力分离（GPU，需先校准）")
         self.public_place_voiceprint_action.setEnabled(
             ready_and_idle and available
         )
@@ -1115,25 +1130,47 @@ class DesktopView:
         self._polish_feedback_timer.stop()
         self._polish_feedback_pending = True
         self.overlay.set_message(
-            "请朗读（说完停顿1秒自动完成）",
+            "请朗读（说完停顿1秒完成，Esc取消）",
             "今天天气不错，我正在校准语音输入，测试一二三四五",
             dot_color=QColor(220, 50, 50),
         )
         self.overlay.show_for_window()
 
-    def show_speaker_enrollment_result(self, *, enrolled: bool) -> None:
+    def show_speaker_enrollment_cancelled(self) -> None:
+        self._polish_feedback_timer.stop()
+        self._polish_feedback_pending = True
+        self.overlay.set_message(
+            "已取消声纹校准",
+            "仍保持原模式",
+            dot_color=QColor(230, 180, 30),
+        )
+        self.overlay.show_for_window()
+        self._polish_feedback_timer.start()
+
+    def show_speaker_enrollment_result(
+        self,
+        *,
+        enrolled: bool,
+        activated_level: PublicPlaceLevel | None = None,
+        downgraded_to_denoise: bool = False,
+    ) -> None:
         self._polish_feedback_timer.stop()
         self._polish_feedback_pending = True
         if enrolled:
+            if activated_level is not None and activated_level in self._PUBLIC_PLACE_LABELS:
+                detail = f"已开启{self._PUBLIC_PLACE_LABELS[activated_level]}"
+            else:
+                detail = "公共场所模式将优先识别你的声音"
             self.overlay.set_message(
-                "本人声线已校准",
-                "公共场所模式将优先保留你的声线",
+                "声纹校准完成",
+                detail,
                 dot_color=QColor(60, 180, 75),
             )
         else:
+            detail = "已自动切换为仅降噪" if downgraded_to_denoise else ""
             self.overlay.set_message(
                 "已清除声纹",
-                "公共场所模式已退回关闭",
+                detail,
                 dot_color=QColor(60, 180, 75),
             )
         self.overlay.show_for_window()

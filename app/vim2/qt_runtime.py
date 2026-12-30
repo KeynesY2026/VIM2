@@ -270,16 +270,20 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
     windows_api = NativeWindowsApi(clipboard_owner=clipboard_owner)
     foreground = ForegroundWindowTracker(windows_api.set_foreground_window)
     bridge = _HotkeyBridge()
+    enrollment_active_cancel: list[threading.Event] = []
     dispatcher = HotkeyDispatcher(
         parse_hotkey(settings.hotkey),
         on_toggle=bridge.toggle_requested.emit,
         on_cancel=bridge.cancel_requested.emit,
-        is_cancellable=lambda: machine.current
-        in {
-            AppState.RECORDING,
-            AppState.LIVE_TRANSCRIBING,
-            AppState.RETRY_PENDING,
-        },
+        is_cancellable=lambda: (
+            machine.current
+            in {
+                AppState.RECORDING,
+                AppState.LIVE_TRANSCRIBING,
+                AppState.RETRY_PENDING,
+            }
+            or bool(enrollment_active_cancel)
+        ),
     )
     hotkey = WindowsHotkeyListener(dispatcher)
     paster = WindowsClipboardPaster(
@@ -306,14 +310,38 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         and settings.selected_model is not ModelId.GPU
     ):
         initial_level = PublicPlaceLevel.VOICEPRINT
-    audio_processor = PublicPlaceAudioProcessor(
-        denoiser_model_path=paths.denoiser_model_path,
-        lazy=initial_level is PublicPlaceLevel.OFF,
-    )
     speaker_guard = SpeakerGuard(
         model_path=paths.speaker_model_path,
         profile_store=SpeakerProfileStore(paths.speaker_profile_file),
         lazy=initial_level in (PublicPlaceLevel.OFF, PublicPlaceLevel.DENOISE),
+    )
+    # Startup self-healing: never enter VOICEPRINT or SEPARATION without a valid
+    # enrolled voiceprint; downgrade cleanly to DENOISE and persist.
+    if (
+        initial_level
+        in (PublicPlaceLevel.VOICEPRINT, PublicPlaceLevel.SEPARATION)
+        and not speaker_guard.has_enrolled_profile
+    ):
+        logging.getLogger(__name__).info(
+            "Startup public_place_level=%s requires an enrolled voiceprint; "
+            "downgrading to denoise",
+            initial_level.value,
+        )
+        initial_level = PublicPlaceLevel.DENOISE
+        SettingsRepository(paths.config_dir).save_public_place_level(
+            initial_level
+        )
+    if initial_level is not settings.public_place_level:
+        from dataclasses import replace as _replace_settings
+
+        settings = _replace_settings(
+            settings,
+            public_place_mode=initial_level is not PublicPlaceLevel.OFF,
+            public_place_level=initial_level,
+        )
+    audio_processor = PublicPlaceAudioProcessor(
+        denoiser_model_path=paths.denoiser_model_path,
+        lazy=initial_level is PublicPlaceLevel.OFF,
     )
     gpu_separator = None
     if settings.selected_model is ModelId.GPU:
@@ -333,11 +361,17 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
 
     shutdown_event = threading.Event()
 
+    def _cancel_current_enrollment() -> None:
+        for ev in list(enrollment_active_cancel):
+            ev.set()
+
     def _enroll_speaker_sample() -> object:
         import numpy as np
 
         if shutdown_event.is_set():
             raise TranscriptionCancelled("Speaker enrollment cancelled on shutdown")
+        cancel_ev = threading.Event()
+        enrollment_active_cancel.append(cancel_ev)
         recorder.start()
         try:
             # Speech-driven capture: wait until >= 2.5s of active speech has been
@@ -352,7 +386,12 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             last_checked_frame = 0
 
             while True:
-                if shutdown_event.wait(poll_s):
+                if shutdown_event.is_set() or cancel_ev.wait(poll_s):
+                    recorder.cancel()
+                    raise TranscriptionCancelled(
+                        "Speaker enrollment cancelled"
+                    )
+                if shutdown_event.is_set():
                     recorder.cancel()
                     raise TranscriptionCancelled(
                         "Speaker enrollment cancelled on shutdown"
@@ -395,9 +434,12 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             except Exception:
                 pass
             raise
+        finally:
+            if cancel_ev in enrollment_active_cancel:
+                enrollment_active_cancel.remove(cancel_ev)
         try:
-            if shutdown_event.is_set():
-                raise TranscriptionCancelled("Speaker enrollment cancelled on shutdown")
+            if shutdown_event.is_set() or cancel_ev.is_set():
+                raise TranscriptionCancelled("Speaker enrollment cancelled")
             profile = speaker_guard.enroll(
                 artifact.samples, artifact.sample_rate
             )
@@ -460,6 +502,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             not has_debug_recordings(paths.debug_recordings_dir),
         ),
         separation_available_provider=lambda: segment_preparer.has_gpu_separator,
+        cancel_speaker_enrollment=_cancel_current_enrollment,
     )
     hotword_editor.changed.connect(controller.hotwords_file_changed)
     bridge.toggle_requested.connect(controller.toggle_recording)
@@ -497,6 +540,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             return
         cleaned_up = True
         shutdown_event.set()
+        _cancel_current_enrollment()
         segment_preparer.unload()
         audio_processor.unload()
         _cleanup_desktop_runtime(

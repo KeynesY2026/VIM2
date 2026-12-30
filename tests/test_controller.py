@@ -1032,3 +1032,73 @@ def test_controller_toggles_public_place_mode_only_when_ready(
     assert controller.public_place_mode is True
     assert saved_flags == [True]
 
+
+def test_controller_enforces_voiceprint_prerequisite_and_downgrades_to_denoise_on_clear(
+    tmp_path: Path,
+) -> None:
+    from vim2.config import PublicPlaceLevel
+    from vim2.recognizer import TranscriptionCancelled
+
+    enrolled_state = [False]
+    should_cancel = [False]
+
+    def _enroll() -> object:
+        if should_cancel[0]:
+            raise TranscriptionCancelled("cancelled")
+        enrolled_state[0] = True
+        return object()
+
+    def _clear() -> None:
+        enrolled_state[0] = False
+
+    machine = StateMachine()
+    recognizer = FakeLifecycleRecognizer(["ok"])
+    recorder = FakeRecorder(tmp_path)
+    paster = FakePaster()
+    view = FakeView()
+    repository = FakeSettingsRepository()
+    saved_levels: list[PublicPlaceLevel] = []
+    repository.save_public_place_level = saved_levels.append
+
+    controller = AppController(
+        machine=machine,
+        settings=Settings(selected_model=ModelId.GPU),
+        settings_repository=repository,
+        recognizer=recognizer,
+        session=VoiceSession(machine, recorder, recognizer, paster),
+        view=view,
+        task_runner=ImmediateRunner(),
+        foreground_window=lambda: 321,
+        enroll_speaker=_enroll,
+        clear_speaker=_clear,
+        speaker_status_provider=lambda: (enrolled_state[0], True),
+        separation_available_provider=lambda: True,
+    )
+    controller.start()
+    assert controller.public_place_level is PublicPlaceLevel.OFF
+
+    # 1. Cancelled enrollment keeps previous tier (OFF) with no error balloon
+    should_cancel[0] = True
+    controller.set_public_place_level(PublicPlaceLevel.SEPARATION)
+    assert controller.public_place_level is PublicPlaceLevel.OFF
+    assert view.errors == []
+
+    # 2. Successful enrollment automatically activates requested SEPARATION tier
+    should_cancel[0] = False
+    controller.set_public_place_level(PublicPlaceLevel.SEPARATION)
+    assert enrolled_state[0] is True
+    assert controller.public_place_level is PublicPlaceLevel.SEPARATION
+    assert saved_levels[-1] is PublicPlaceLevel.SEPARATION
+
+    # 3. Clearing voiceprint while in SEPARATION downgrades to nearest valid tier: DENOISE
+    controller.clear_speaker_voice()
+    assert enrolled_state[0] is False
+    assert controller.public_place_level is PublicPlaceLevel.DENOISE
+    assert saved_levels[-1] is PublicPlaceLevel.DENOISE
+
+    # 4. Clearing voiceprint while in OFF stays OFF
+    controller.set_public_place_level(PublicPlaceLevel.OFF)
+    controller.clear_speaker_voice()
+    assert controller.public_place_level is PublicPlaceLevel.OFF
+
+

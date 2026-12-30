@@ -116,6 +116,7 @@ class AppController:
         speaker_status_provider: Callable[[], tuple[bool, bool]] | None = None,
         clear_debug_recordings: Callable[[], object] | None = None,
         separation_available_provider: Callable[[], bool] | None = None,
+        cancel_speaker_enrollment: Callable[[], None] | None = None,
     ) -> None:
         self._machine = machine
         self._settings = settings
@@ -133,6 +134,9 @@ class AppController:
         self._speaker_status_provider = speaker_status_provider
         self._clear_debug_recordings = clear_debug_recordings
         self._separation_available_provider = separation_available_provider
+        self._cancel_speaker_enrollment = cancel_speaker_enrollment
+        self._pending_public_place_level: PublicPlaceLevel | None = None
+        self._enrolling_speaker = False
         if preflight_check is not None:
             self._preflight_check: Callable[[ModelId], PreflightResult] | None = (
                 preflight_check
@@ -184,6 +188,10 @@ class AppController:
     @property
     def debug_mode(self) -> bool:
         return self._settings.debug_mode
+
+    @property
+    def is_enrolling_speaker(self) -> bool:
+        return self._enrolling_speaker
 
     @property
     def last_export_error(self) -> str | None:
@@ -411,6 +419,11 @@ class AppController:
 
     def cancel(self) -> None:
         if self._shutting_down or self.state is AppState.EXITING:
+            return
+        if self._enrolling_speaker:
+            self._pending_public_place_level = None
+            if self._cancel_speaker_enrollment is not None:
+                self._cancel_speaker_enrollment()
             return
         self._preview_pending = False
         if self._preview_busy:
@@ -758,9 +771,28 @@ class AppController:
         ):
             self._render_public_place_mode()
             return
+        if level in (PublicPlaceLevel.VOICEPRINT, PublicPlaceLevel.SEPARATION):
+            if self._speaker_status_provider is not None:
+                enrolled, available = self._speaker_status_provider()
+                if not available:
+                    self._render_public_place_mode()
+                    return
+                if not enrolled:
+                    # Keep current tier checked while running voiceprint calibration;
+                    # only switch to target level if enrollment succeeds.
+                    self._render_public_place_mode()
+                    if self._enroll_speaker is not None:
+                        self._pending_public_place_level = level
+                        self.enroll_speaker_voice()
+                    return
         if level is self.public_place_level:
             self._render_public_place_mode()
             return
+        self._commit_public_place_level(level, show_feedback=True)
+
+    def _commit_public_place_level(
+        self, level: PublicPlaceLevel, *, show_feedback: bool
+    ) -> None:
         enabled = level is not PublicPlaceLevel.OFF
         self._settings = replace(
             self._settings,
@@ -790,17 +822,18 @@ class AppController:
             if callable(set_session_mode):
                 set_session_mode(enabled)
         self._render_public_place_mode()
-        show_level_feedback = getattr(
-            self._view, "show_public_place_level_feedback", None
-        )
-        if callable(show_level_feedback):
-            show_level_feedback(level)
-        else:
-            show_feedback = getattr(
-                self._view, "show_public_place_mode_feedback", None
+        if show_feedback:
+            show_level_feedback = getattr(
+                self._view, "show_public_place_level_feedback", None
             )
-            if callable(show_feedback):
-                show_feedback(enabled)
+            if callable(show_level_feedback):
+                show_level_feedback(level)
+            else:
+                show_feedback_fn = getattr(
+                    self._view, "show_public_place_mode_feedback", None
+                )
+                if callable(show_feedback_fn):
+                    show_feedback_fn(enabled)
 
     def _render_public_place_mode(self) -> None:
         render_level = getattr(
@@ -890,10 +923,12 @@ class AppController:
             or self._operation_busy
             or self._enroll_speaker is None
         ):
+            self._pending_public_place_level = None
             self._render_speaker_enrollment()
             return
         self._operation_busy = True
-        self._set_view_busy("正在校准声线")
+        self._enrolling_speaker = True
+        self._set_view_busy("正在校准声纹")
         show_progress = getattr(
             self._view, "show_speaker_enrollment_progress", None
         )
@@ -908,25 +943,45 @@ class AppController:
     def _on_speaker_enrolled(self, result: object) -> None:
         del result
         self._operation_busy = False
+        self._enrolling_speaker = False
         self._set_view_busy(None)
+        pending_level = self._pending_public_place_level
+        self._pending_public_place_level = None
         if self._shutting_down or self.state is AppState.EXITING:
             return
         self._render_speaker_enrollment()
+        if pending_level is not None:
+            self._commit_public_place_level(pending_level, show_feedback=False)
         show_result = getattr(
             self._view, "show_speaker_enrollment_result", None
         )
         if callable(show_result):
-            show_result(enrolled=True)
+            try:
+                show_result(enrolled=True, activated_level=pending_level)
+            except TypeError:
+                show_result(enrolled=True)
         self._reload_pending_hotwords()
 
     def _on_speaker_enroll_error(self, error: Exception) -> None:
         self._operation_busy = False
+        self._enrolling_speaker = False
         self._set_view_busy(None)
+        self._pending_public_place_level = None
         if self._shutting_down or self.state is AppState.EXITING:
             return
+        self._render_public_place_mode()
         self._render_speaker_enrollment()
-        self._view.hide_overlay()
-        self._view.show_error(f"声线校准失败：{error}")
+        if isinstance(error, TranscriptionCancelled):
+            show_cancelled = getattr(
+                self._view, "show_speaker_enrollment_cancelled", None
+            )
+            if callable(show_cancelled):
+                show_cancelled()
+            else:
+                self._view.hide_overlay()
+        else:
+            self._view.hide_overlay()
+            self._view.show_error(f"声纹校准失败，仍保持原模式：{error}")
         self._reload_pending_hotwords()
 
     def clear_speaker_voice(self) -> None:
@@ -938,41 +993,25 @@ class AppController:
         ):
             return
         self._clear_speaker()
-        if self.public_place_level is not PublicPlaceLevel.OFF:
-            self._settings = replace(
-                self._settings,
-                public_place_mode=False,
-                public_place_level=PublicPlaceLevel.OFF,
+        downgraded = False
+        if self.public_place_level in (
+            PublicPlaceLevel.VOICEPRINT,
+            PublicPlaceLevel.SEPARATION,
+        ):
+            self._commit_public_place_level(
+                PublicPlaceLevel.DENOISE, show_feedback=False
             )
-            save_level = getattr(
-                self._settings_repository, "save_public_place_level", None
-            )
-            if callable(save_level):
-                save_level(PublicPlaceLevel.OFF)
-            else:
-                save_fn = getattr(
-                    self._settings_repository, "save_public_place_mode", None
-                )
-                if callable(save_fn):
-                    save_fn(False)
-            set_session_level = getattr(
-                self._session, "set_public_place_level", None
-            )
-            if callable(set_session_level):
-                set_session_level(PublicPlaceLevel.OFF)
-            else:
-                set_session_mode = getattr(
-                    self._session, "set_public_place_mode", None
-                )
-                if callable(set_session_mode):
-                    set_session_mode(False)
+            downgraded = True
         self._render_public_place_mode()
         self._render_speaker_enrollment()
         show_result = getattr(
             self._view, "show_speaker_enrollment_result", None
         )
         if callable(show_result):
-            show_result(enrolled=False)
+            try:
+                show_result(enrolled=False, downgraded_to_denoise=downgraded)
+            except TypeError:
+                show_result(enrolled=False)
 
     def begin_shutdown(self) -> None:
         self._shutting_down = True
