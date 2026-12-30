@@ -1190,7 +1190,12 @@ class AppController:
             return
         self._render_speaker_enrollment()
         if pending_level is not None:
-            self._commit_public_place_level(pending_level, show_feedback=False)
+            self._commit_public_place_level(
+                pending_level,
+                show_feedback=(pending_level is PublicPlaceLevel.SEPARATION),
+            )
+            if self._operation_busy:
+                return
         show_result = getattr(
             self._view, "show_speaker_enrollment_result", None
         )
