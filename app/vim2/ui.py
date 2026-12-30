@@ -530,10 +530,6 @@ class DesktopView:
             action.setCheckable(True)
             self._polish_action_group.addAction(action)
         self.polish_off_action.setChecked(True)
-        self.polish_reload_vram_action = QAction(
-            "重新识别显存", self.polish_menu
-        )
-        self.polish_reload_vram_action.setEnabled(False)
         self._microphone_action_group = QActionGroup(self.microphone_menu)
         self._microphone_action_group.setExclusive(True)
         self._rendered_public_place_level = PublicPlaceLevel.OFF
@@ -588,8 +584,6 @@ class DesktopView:
         self.polish_menu.addSeparator()
         self.polish_menu.addAction(self.polish_gpu_action)
         self.polish_menu.addAction(self.polish_gpu_4b_action)
-        self.polish_menu.addSeparator()
-        self.polish_menu.addAction(self.polish_reload_vram_action)
         self.menu.addSeparator()
         self.menu.addMenu(self.public_place_menu)
         self.menu.addSeparator()
@@ -679,11 +673,6 @@ class DesktopView:
                 "set_polish_option",
                 lambda dev, _mid: controller.set_polish_device(dev),
             )(PolishDevice.GPU, PolishModelId.QWEN3_4B)
-        )
-        self.polish_reload_vram_action.triggered.connect(
-            lambda: getattr(
-                controller, "reload_polish_for_vram", lambda: None
-            )()
         )
         self.public_place_off_action.triggered.connect(
             lambda: getattr(
@@ -841,9 +830,6 @@ class DesktopView:
             self.polish_gpu_4b_action.setText("GPU · Qwen3-4B")
         self.polish_gpu_4b_action.setEnabled(
             can_switch and gpu_available and has_4b
-        )
-        self.polish_reload_vram_action.setEnabled(
-            can_switch and gpu_available and device is PolishDevice.GPU
         )
 
     def show_polish_loading(

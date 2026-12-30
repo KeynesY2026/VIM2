@@ -656,12 +656,28 @@ class AppController:
             self._shutting_down
             or self.state is not AppState.READY
             or self._operation_busy
-            or (
-                device is self.polish_device
-                and (device is PolishDevice.OFF or model_id is self.polish_model)
-            )
         ):
             self._render_polish()
+            return
+        is_same_selection = device is self.polish_device and (
+            device is PolishDevice.OFF or model_id is self.polish_model
+        )
+        if is_same_selection:
+            # Clicking the already-selected GPU polish option reloads it to
+            # re-detect live free VRAM; Off/CPU remain harmless no-ops.
+            if (
+                device is PolishDevice.GPU
+                and self._polish_server is not None
+            ):
+                self._apply_polish_configuration(
+                    device,
+                    model_id,
+                    persist=False,
+                    startup=False,
+                    force_restart=True,
+                )
+            else:
+                self._render_polish()
             return
         if self._polish_server is None:
             self._settings = replace(
