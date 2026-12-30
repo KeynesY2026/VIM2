@@ -499,6 +499,7 @@ class DesktopView:
         ) = None
         self._rendered_polish_device = DEFAULT_POLISH_DEVICE
         self._rendered_polish_model = DEFAULT_POLISH_MODEL
+        self._rendered_polish_gpu_layers: int | None = None
         self._model_action_group = QActionGroup(self.model_menu)
         self._model_action_group.setExclusive(True)
         self.cpu_model_action = QAction(
@@ -748,15 +749,32 @@ class DesktopView:
         self.render_polish(
             self._rendered_polish_device,
             self._rendered_polish_model,
+            gpu_layers=self._rendered_polish_gpu_layers,
         )
+
+    @staticmethod
+    def _format_gpu_layers_tag(
+        model_id: PolishModelId, gpu_layers: int | None
+    ) -> str:
+        if gpu_layers is None:
+            return ""
+        total = POLISH_MODEL_SPECS[model_id].total_layers
+        if gpu_layers >= total:
+            return f"全 GPU {total}/{total}层"
+        return f"GPU {gpu_layers}/{total}层"
 
     def render_polish(
         self,
         device: PolishDevice,
         model_id: PolishModelId,
+        *,
+        gpu_layers: int | None = None,
     ) -> None:
         self._rendered_polish_device = device
         self._rendered_polish_model = model_id
+        self._rendered_polish_gpu_layers = (
+            gpu_layers if device is PolishDevice.GPU else None
+        )
         gpu_available = (
             self._polish_gpu_availability_provider()
             if self._polish_gpu_availability_provider is not None
@@ -811,6 +829,15 @@ class DesktopView:
             self.polish_gpu_action.setText("GPU · Qwen3-1.7B（未检测到 CUDA）")
         elif not has_1_7b:
             self.polish_gpu_action.setText("GPU · Qwen3-1.7B（缺少模型）")
+        elif (
+            device is PolishDevice.GPU
+            and model_id is PolishModelId.QWEN3_1_7B
+            and self._rendered_polish_gpu_layers is not None
+        ):
+            tag = self._format_gpu_layers_tag(
+                PolishModelId.QWEN3_1_7B, self._rendered_polish_gpu_layers
+            )
+            self.polish_gpu_action.setText(f"GPU · Qwen3-1.7B（{tag}）")
         else:
             self.polish_gpu_action.setText("GPU · Qwen3-1.7B")
         self.polish_gpu_action.setEnabled(
@@ -826,6 +853,15 @@ class DesktopView:
             self.polish_gpu_4b_action.setText("GPU · Qwen3-4B（未检测到 CUDA）")
         elif not has_4b:
             self.polish_gpu_4b_action.setText("GPU · Qwen3-4B（缺少模型）")
+        elif (
+            device is PolishDevice.GPU
+            and model_id is PolishModelId.QWEN3_4B
+            and self._rendered_polish_gpu_layers is not None
+        ):
+            tag = self._format_gpu_layers_tag(
+                PolishModelId.QWEN3_4B, self._rendered_polish_gpu_layers
+            )
+            self.polish_gpu_4b_action.setText(f"GPU · Qwen3-4B（{tag}）")
         else:
             self.polish_gpu_4b_action.setText("GPU · Qwen3-4B")
         self.polish_gpu_4b_action.setEnabled(
@@ -857,6 +893,8 @@ class DesktopView:
         self,
         device: PolishDevice,
         model_id: PolishModelId,
+        *,
+        gpu_layers: int | None = None,
     ) -> None:
         self._polish_feedback_timer.stop()
         self._polish_feedback_pending = True
@@ -868,9 +906,13 @@ class DesktopView:
             short_name = POLISH_MODEL_SPECS[model_id].display_name.split(
                 "（", 1
             )[0]
+            detail = f"{device.value.upper()} · {short_name}"
+            if device is PolishDevice.GPU and gpu_layers is not None:
+                tag = self._format_gpu_layers_tag(model_id, gpu_layers)
+                detail = f"{detail} · {tag}"
             self.overlay.set_message(
                 "润色模型已就绪",
-                f"{device.value.upper()} · {short_name}",
+                detail,
                 dot_color=QColor(60, 180, 75),
             )
         self.overlay.show_for_window()

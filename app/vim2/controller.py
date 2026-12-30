@@ -769,7 +769,13 @@ class AppController:
         self._render_polish()
         show_ready = getattr(self._view, "show_polish_ready", None)
         if show_ready is not None:
-            show_ready(device, model_id)
+            gpu_layers = getattr(
+                self._polish_server, "active_gpu_layers", None
+            )
+            try:
+                show_ready(device, model_id, gpu_layers=gpu_layers)
+            except TypeError:
+                show_ready(device, model_id)
         if startup and self.public_place_level is PublicPlaceLevel.SEPARATION:
             self._preload_separation_async(startup=True)
             return
@@ -814,7 +820,19 @@ class AppController:
     def _render_polish(self) -> None:
         render_fn = getattr(self._view, "render_polish", None)
         if render_fn is not None:
-            render_fn(self.polish_device, self.polish_model)
+            gpu_layers = (
+                getattr(self._polish_server, "active_gpu_layers", None)
+                if self._polish_server is not None
+                else None
+            )
+            try:
+                render_fn(
+                    self.polish_device,
+                    self.polish_model,
+                    gpu_layers=gpu_layers,
+                )
+            except TypeError:
+                render_fn(self.polish_device, self.polish_model)
 
     def set_public_place_mode(self, enabled: bool) -> None:
         self.set_public_place_level(

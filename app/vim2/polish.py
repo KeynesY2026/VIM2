@@ -430,7 +430,7 @@ class LlamaServerManager:
         process_starter: ProcessStarter = _default_start_process,
         health_checker: Callable[[str], bool] = _check_health,
         startup_timeout_seconds: float = _SERVER_STARTUP_TIMEOUT_SECONDS,
-        vram_gb_provider: Callable[[], float | None] = _detect_gpu_vram_gb,
+        vram_gb_provider: Callable[[], float | None] | None = None,
     ) -> None:
         self._paths = paths
         self._process_starter = process_starter
@@ -443,6 +443,7 @@ class LlamaServerManager:
         self._device = PolishDevice.OFF
         self._model_id = DEFAULT_POLISH_MODEL
         self._base_url: str | None = None
+        self._active_gpu_layers: int | None = None
 
     @property
     def device(self) -> PolishDevice:
@@ -458,6 +459,11 @@ class LlamaServerManager:
     def base_url(self) -> str | None:
         with self._lock:
             return self._base_url
+
+    @property
+    def active_gpu_layers(self) -> int | None:
+        with self._lock:
+            return self._active_gpu_layers
 
     @property
     def is_running(self) -> bool:
@@ -499,8 +505,15 @@ class LlamaServerManager:
         ]
         if device is PolishDevice.CPU:
             command.extend(["-ngl", "0", "-t", str(_default_cpu_threads())])
+            self._active_gpu_layers = None
         elif device is PolishDevice.GPU:
-            gpu_layers = _select_gpu_layers(spec, self._vram_gb_provider())
+            override_vram = (
+                self._vram_gb_provider()
+                if self._vram_gb_provider is not None
+                else None
+            )
+            gpu_layers = _select_gpu_layers(spec, override_vram)
+            self._active_gpu_layers = gpu_layers
             command.extend(["-ngl", str(gpu_layers)])
         return command
 
@@ -610,6 +623,7 @@ class LlamaServerManager:
         process = self._process
         self._process = None
         self._base_url = None
+        self._active_gpu_layers = None
         if process is not None and process.poll() is None:
             try:
                 process.terminate()
