@@ -1235,15 +1235,12 @@ class VoiceSession:
                     text = item.preview_text.strip()
 
             logging.getLogger(__name__).info(
-                "Two-pass segment refined: id=%d dur=%.2fs refine=%.2fs chars=%d%s "
-                "| pass1=%r | pass2=%r",
+                "Two-pass segment refined: id=%d dur=%.2fs refine=%.2fs chars=%d%s",
                 item.key.segment_id,
                 audio.duration_seconds,
                 monotonic() - t_refine,
                 len(text),
                 speaker_note,
-                item.preview_text,
-                text,
             )
             if self._segment_store.mark_finalized(item.key, text):
                 self._release_safe_pcm()

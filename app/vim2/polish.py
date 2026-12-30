@@ -873,17 +873,13 @@ class LocalLlmPolisher:
             polished = "".join(results)
             elapsed = time.monotonic() - started_at
             logger.info(
-                "LLM polish completed in %.2fs (device=%s, model=%s, chunks=%d, orig_len=%d, out_len=%d) "
-                "| raw=%r | ref=%r | polished=%r",
+                "LLM polish completed in %.2fs (device=%s, model=%s, chunks=%d, orig_len=%d, out_len=%d)",
                 elapsed,
                 self._server.device.value,
                 self._server.model_id.value,
                 len(chunks),
                 len(stripped),
                 len(polished),
-                stripped,
-                cleaned_ref,
-                polished,
             )
             status = (
                 "fallback"
@@ -925,16 +921,12 @@ class LocalLlmPolisher:
             return text
 
         logger.info(
-            "LLM polish completed in %.2fs (device=%s, model=%s, orig_len=%d, out_len=%d) "
-            "| raw=%r | ref=%r | polished=%r",
+            "LLM polish completed in %.2fs (device=%s, model=%s, orig_len=%d, out_len=%d)",
             elapsed,
             self._server.device.value,
             self._server.model_id.value,
             len(stripped),
             len(polished),
-            stripped,
-            cleaned_ref,
-            polished,
         )
         self._emit_outcome(
             PolishOutcome(

@@ -12,7 +12,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SIMILARITY_THRESHOLD = 0.32
+DEFAULT_SIMILARITY_THRESHOLD = 0.27
 MIN_VERIFY_SECONDS = 0.55
 MIN_ANCHOR_SECONDS = 0.80
 MIN_ENROLL_SECONDS = 0.80
@@ -382,7 +382,7 @@ class SpeakerGuard:
         # (>= extend_th) to preserve onset syllables and mild background overlap
         # without ever admitting standalone bystander passages.
         seed_th = self._similarity_threshold
-        extend_th = max(0.24, seed_th - 0.05)
+        extend_th = max(0.22, seed_th - 0.04)
         win_keep = [
             (s is not None and s >= seed_th) for s in win_sims
         ]
