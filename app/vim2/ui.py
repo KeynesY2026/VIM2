@@ -886,6 +886,10 @@ class DesktopView:
             self._rendered_public_place_mode
         )
         self.overlay.set_public_place_mode(self._rendered_public_place_mode)
+        self.render_speaker_enrollment(
+            enrolled=self._rendered_speaker_enrolled,
+            available=self._rendered_speaker_available,
+        )
         state = self._rendered_state or AppState.STARTING
         tooltip = self._tooltip_for_state(state)
         if tooltip != self._rendered_tooltip:
@@ -946,7 +950,9 @@ class DesktopView:
         self._rendered_speaker_enrolled = bool(enrolled)
         self._rendered_speaker_available = bool(available)
         can_operate = (
-            self._rendered_state is AppState.READY and self._busy_label is None
+            self._rendered_state is AppState.READY
+            and self._busy_label is None
+            and self._rendered_public_place_mode
         )
         if not available and not enrolled:
             self.speaker_menu.setTitle("声线校准：不可用")

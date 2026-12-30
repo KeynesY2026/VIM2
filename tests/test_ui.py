@@ -823,8 +823,14 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
     assert "公共场所模式" not in view.tray.toolTip()
 
     view.render_state(AppState.READY, ModelId.CPU)
+    # Normal mode: speaker calibration menu is disabled (only active in public-place mode)
     view.render_speaker_enrollment(enrolled=False, available=True)
     assert view.speaker_menu.title() == "声线校准：未校准"
+    assert not view.speaker_menu.isEnabled()
+    assert not view.enroll_speaker_action.isEnabled()
+
+    view.render_public_place_mode(True)
+    assert view.speaker_menu.isEnabled()
     assert view.enroll_speaker_action.text() == "校准声线"
     assert view.enroll_speaker_action.isEnabled()
     assert not view.clear_speaker_action.isEnabled()
@@ -836,12 +842,12 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
 
     # Busy state while READY disables config actions and updates tooltip
     view.set_busy("正在校准声线")
-    assert view.tray.toolTip() == "VIM2 · 正在校准声线"
+    assert view.tray.toolTip() == "VIM2 · 正在校准声线 · 公共场所模式"
     assert not view.public_place_mode_action.isEnabled()
     assert not view.enroll_speaker_action.isEnabled()
     assert not view.debug_mode_action.isEnabled()
     view.set_busy(None)
-    assert view.tray.toolTip() == "VIM2 · 已就绪"
+    assert view.tray.toolTip() == "VIM2 · 已就绪 · 公共场所模式"
     assert view.public_place_mode_action.isEnabled()
     view.overlay.close()
 
