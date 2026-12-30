@@ -214,6 +214,14 @@ class AppController:
             return
         self._machine.transition_to(AppState.READY)
         self._render()
+        # Load MossFormer2 BEFORE GPU polish on startup so free-VRAM detection
+        # accounts for MossFormer2 and polish-ready overlay is never overwritten.
+        if self.public_place_level is PublicPlaceLevel.SEPARATION:
+            self._preload_separation_async(startup=True)
+            return
+        self._start_startup_polish_if_needed()
+
+    def _start_startup_polish_if_needed(self) -> None:
         if (
             self._polish_server is not None
             and self._settings.polish_device is not PolishDevice.OFF
@@ -224,8 +232,6 @@ class AppController:
                 persist=False,
                 startup=True,
             )
-        elif self.public_place_level is PublicPlaceLevel.SEPARATION:
-            self._preload_separation_async(startup=True)
 
     def _on_startup_error(self, error: Exception) -> None:
         self._operation_busy = False
@@ -776,9 +782,6 @@ class AppController:
                 show_ready(device, model_id, gpu_layers=gpu_layers)
             except TypeError:
                 show_ready(device, model_id)
-        if startup and self.public_place_level is PublicPlaceLevel.SEPARATION:
-            self._preload_separation_async(startup=True)
-            return
         self._reload_pending_hotwords()
 
     def _on_polish_configure_error(
@@ -937,7 +940,10 @@ class AppController:
         separator = getattr(preparer, "_separator", None) if preparer is not None else None
         if separator is None or not getattr(separator, "is_available", False):
             set_session_level(PublicPlaceLevel.SEPARATION)
-            if show_feedback and not startup:
+            if startup:
+                self._start_startup_polish_if_needed()
+                return
+            if show_feedback:
                 show_level_feedback = getattr(
                     self._view, "show_public_place_level_feedback", None
                 )
@@ -946,7 +952,10 @@ class AppController:
             return
         if getattr(separator, "is_loaded", False):
             set_session_level(PublicPlaceLevel.SEPARATION)
-            if show_feedback and not startup:
+            if startup:
+                self._start_startup_polish_if_needed()
+                return
+            if show_feedback:
                 show_level_feedback = getattr(
                     self._view, "show_public_place_level_feedback", None
                 )
@@ -964,7 +973,9 @@ class AppController:
             lambda _res: self._on_separation_loaded(
                 startup=startup, show_feedback=show_feedback
             ),
-            self._on_separation_load_error,
+            lambda error: self._on_separation_load_error(
+                error, startup=startup
+            ),
         )
 
     def _on_separation_loaded(
@@ -975,6 +986,12 @@ class AppController:
         if self._shutting_down or self.state is AppState.EXITING:
             return
         self._render_public_place_mode()
+        if startup and (
+            self._polish_server is not None
+            and self._settings.polish_device is not PolishDevice.OFF
+        ):
+            self._start_startup_polish_if_needed()
+            return
         if show_feedback or startup:
             show_level_feedback = getattr(
                 self._view, "show_public_place_level_feedback", None
@@ -983,7 +1000,9 @@ class AppController:
                 show_level_feedback(PublicPlaceLevel.SEPARATION)
         self._reload_pending_hotwords()
 
-    def _on_separation_load_error(self, error: Exception) -> None:
+    def _on_separation_load_error(
+        self, error: Exception, *, startup: bool = False
+    ) -> None:
         self._operation_busy = False
         self._set_view_busy(None)
         if self._shutting_down or self.state is AppState.EXITING:
@@ -991,6 +1010,9 @@ class AppController:
         self._render_public_place_mode()
         self._view.hide_overlay()
         self._view.show_warning(f"强力分离模型加载失败，已自动降级：{error}")
+        if startup:
+            self._start_startup_polish_if_needed()
+            return
         self._reload_pending_hotwords()
 
     def _render_public_place_mode(self) -> None:
