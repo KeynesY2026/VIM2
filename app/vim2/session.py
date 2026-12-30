@@ -137,6 +137,8 @@ class VoiceSession:
         self._segment_store = SegmentStateStore(draft_dir=draft_dir)
         self._two_pass_session_id = 0
         self._pass1_cursor = 0
+        self._pass1_speaker_blocked = False
+        self._pass1_last_speaker_check_frame = 0
         self._two_pass_queue: queue.Queue[SegmentRecord | None] | None = None
         self._two_pass_worker: threading.Thread | None = None
         self._two_pass_cancel = threading.Event()
@@ -697,6 +699,8 @@ class VoiceSession:
         self._segmenter.reset()
         self._pass1_cursor = 0
         self._last_pass1_text = ""
+        self._pass1_speaker_blocked = False
+        self._pass1_last_speaker_check_frame = 0
         self._two_pass_session_id = self._segment_store.start_session()
         self._processed_buffer.reset()
         if self._speaker_guard is not None:
@@ -792,16 +796,26 @@ class VoiceSession:
                 text = ""
                 is_speech = rms >= 0.002
                 is_endpoint = False
-            self._segment_store.set_active_preview(self._two_pass_session_id, text)
+            self._update_pass1_speaker_gate(
+                end_frame=sub_start + len(sub),
+                sample_rate=delta.sample_rate,
+                is_speech=is_speech,
+            )
+            display_text = "" if self._pass1_speaker_blocked else text
+            self._segment_store.set_active_preview(
+                self._two_pass_session_id, display_text
+            )
             span = self._segmenter.feed(
                 sub,
                 start_frame=sub_start,
                 is_speech=is_speech,
-                preview_text=text,
+                preview_text=display_text,
                 is_endpoint=is_endpoint,
             )
             if span is not None:
                 self._last_pass1_text = ""
+                self._pass1_speaker_blocked = False
+                self._pass1_last_speaker_check_frame = span.end_frame
                 if preview_engine is not None:
                     preview_engine.reset_utterance()
                 logging.getLogger(__name__).info(
@@ -811,6 +825,47 @@ class VoiceSession:
                     span.forced_split,
                 )
                 self._enqueue_two_pass_span(span)
+
+    def _update_pass1_speaker_gate(
+        self,
+        *,
+        end_frame: int,
+        sample_rate: int,
+        is_speech: bool,
+    ) -> None:
+        if (
+            not self._public_place_mode
+            or self._speaker_guard is None
+            or not getattr(self._speaker_guard, "is_available", True)
+        ):
+            self._pass1_speaker_blocked = False
+            return
+        active_start = self._segmenter.active_start_frame
+        if active_start is None:
+            self._pass1_speaker_blocked = False
+            return
+        check_interval = int(sample_rate * 0.5)
+        min_window = int(sample_rate * 0.6)
+        max_window = int(sample_rate * 1.2)
+        if (
+            not is_speech
+            or end_frame - active_start < min_window
+            or end_frame - self._pass1_last_speaker_check_frame < check_interval
+        ):
+            return
+        self._pass1_last_speaker_check_frame = end_frame
+        win_start = max(active_start, end_frame - max_window)
+        try:
+            window = self._read_two_pass_range(win_start, end_frame)
+        except (RuntimeError, ValueError):
+            return
+        try:
+            check = self._speaker_guard.verify_segment(
+                window.samples, window.sample_rate
+            )
+        finally:
+            self._recorder.discard(window)
+        self._pass1_speaker_blocked = not check.accepted
 
     def _enqueue_two_pass_span(self, span) -> None:
         if self._two_pass_queue is None:
