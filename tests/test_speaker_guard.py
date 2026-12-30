@@ -167,7 +167,7 @@ def test_mask_non_primary_audio_silences_bystander_prefix_in_mixed_segment(
     assert res.accepted is True
     assert res.source == "enrolled_masked"
     assert 0.35 <= res.kept_ratio <= 0.70
-    # First 2s of bystander prefix must be silenced to ~0, last 2s of primary kept
-    assert float(np.max(np.abs(res.samples[: 16_000 * 2]))) < 1e-4
+    # Compacted output drops the bystander prefix and keeps the primary audio
+    assert res.samples.size < mixed.size
     assert float(np.mean(res.samples[-16_000 * 2 :])) > 0.045
 

@@ -409,11 +409,43 @@ class SpeakerGuard:
                 pcm, True, 1.0, mean_kept_sim, f"{source_prefix}_match"
             )
 
-        # Smooth mask transitions over ~40ms to avoid clicks at mute boundaries.
-        fade = max(1, int(sample_rate * 0.04))
-        kernel = np.ones(fade, dtype=np.float32) / float(fade)
-        smooth_mask = np.convolve(raw_mask, kernel, mode="same").astype(np.float32)
-        filtered = (pcm * smooth_mask).astype(np.float32)
+        # Dilate each kept primary-speaker island by +-0.15s so opening/closing
+        # syllables are never clipped, then compact islands with a short 0.20s
+        # silence bridge instead of leaving multi-second dead-zero gaps that
+        # cause Fun-ASR-Nano to emit EOS early and drop later speech.
+        pad = int(sample_rate * 0.15)
+        bridge = np.zeros(int(sample_rate * 0.20), dtype=np.float32)
+        fade = max(1, int(sample_rate * 0.025))
+
+        islands: list[tuple[int, int]] = []
+        active_indices = np.flatnonzero(raw_mask > 0.0)
+        if active_indices.size > 0:
+            splits = np.where(np.diff(active_indices) > 1)[0] + 1
+            for group in np.split(active_indices, splits):
+                seg_s = max(0, int(group[0]) - pad)
+                seg_e = min(pcm.size, int(group[-1]) + 1 + pad)
+                if islands and seg_s <= islands[-1][1] + int(sample_rate * 0.25):
+                    islands[-1] = (islands[-1][0], max(islands[-1][1], seg_e))
+                else:
+                    islands.append((seg_s, seg_e))
+
+        pieces: list[np.ndarray] = []
+        for idx, (seg_s, seg_e) in enumerate(islands):
+            clip = pcm[seg_s:seg_e].copy()
+            f = min(fade, clip.size // 4)
+            if f > 1:
+                ramp = np.linspace(0.0, 1.0, f, dtype=np.float32)
+                clip[:f] *= ramp
+                clip[-f:] *= ramp[::-1]
+            if idx > 0:
+                pieces.append(bridge)
+            pieces.append(clip)
+
+        filtered = (
+            np.concatenate(pieces).astype(np.float32)
+            if pieces
+            else np.empty(0, dtype=np.float32)
+        )
         return SpeakerMaskResult(
             filtered, True, kept_ratio, mean_kept_sim, f"{source_prefix}_masked"
         )
