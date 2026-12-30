@@ -503,19 +503,6 @@ def test_desktop_view_polish_menu_reflects_availability_and_selection() -> None:
         view.overlay.close()
 
 
-def test_select_gpu_layers_adapts_to_live_free_vram() -> None:
-    from vim2.polish import POLISH_MODEL_SPECS, PolishModelId, _select_gpu_layers
-
-    spec_4b = POLISH_MODEL_SPECS[PolishModelId.QWEN3_4B]
-    # Plenty of free VRAM -> full GPU (no CPU offload)
-    assert _select_gpu_layers(spec_4b, free_vram_gb=8.0) == 99
-    # Tight free VRAM (e.g. 4GB GPU with ASR + separation leaving ~1.1GB) -> partial hybrid offload
-    hybrid_layers = _select_gpu_layers(spec_4b, free_vram_gb=1.1)
-    assert 1 <= hybrid_layers < spec_4b.total_layers
-    # Almost no free VRAM -> 0 layers on GPU
-    assert _select_gpu_layers(spec_4b, free_vram_gb=0.2) == 0
-
-
 def test_settings_repository_saves_polish_settings_and_migrates_legacy_0_6b(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

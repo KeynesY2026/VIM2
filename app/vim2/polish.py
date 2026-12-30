@@ -42,8 +42,6 @@ class PolishModelSpec:
     display_name: str
     filename: str
     gpu_layers_4gb: int
-    total_layers: int = 28
-    full_gpu_vram_gb: float = 1.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,16 +60,12 @@ POLISH_MODEL_SPECS: dict[PolishModelId, PolishModelSpec] = {
         display_name="Qwen3-1.7B",
         filename="Qwen3-1.7B-Q4_K_M.gguf",
         gpu_layers_4gb=22,
-        total_layers=28,
-        full_gpu_vram_gb=1.5,
     ),
     PolishModelId.QWEN3_4B: PolishModelSpec(
         model_id=PolishModelId.QWEN3_4B,
         display_name="Qwen3-4B",
         filename="Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
         gpu_layers_4gb=16,
-        total_layers=36,
-        full_gpu_vram_gb=3.0,
     ),
 }
 
@@ -242,52 +236,10 @@ def _detect_gpu_vram_gb() -> float | None:
         return None
 
 
-def _detect_free_gpu_vram_gb() -> float | None:
-    try:
-        import torch  # type: ignore[import-not-found]
-    except ImportError:
-        return None
-    try:
-        if not torch.cuda.is_available():
-            return None
-        free_bytes, _total_bytes = torch.cuda.mem_get_info(0)
-        return free_bytes / (1024**3)
-    except Exception:
-        return None
-
-
 def _select_gpu_layers(
     spec: PolishModelSpec,
     vram_gb: float | None = None,
-    *,
-    free_vram_gb: float | None = None,
 ) -> int:
-    # Prefer live available free VRAM when no explicit total vram_gb override is given.
-    if vram_gb is None:
-        live_free = (
-            _detect_free_gpu_vram_gb() if free_vram_gb is None else free_vram_gb
-        )
-        if live_free is not None:
-            headroom_gb = 0.35
-            usable_gb = max(0.0, live_free - headroom_gb)
-            if usable_gb >= spec.full_gpu_vram_gb:
-                logger.info(
-                    "GPU polish auto-offload: model=%s free_vram=%.2fGB -> full GPU (-ngl 99)",
-                    spec.model_id.value,
-                    live_free,
-                )
-                return 99
-            ratio = usable_gb / max(spec.full_gpu_vram_gb, 0.1)
-            layers = max(0, min(spec.total_layers, int(spec.total_layers * ratio)))
-            logger.info(
-                "GPU polish auto-offload: model=%s free_vram=%.2fGB -> hybrid (-ngl %d/%d)",
-                spec.model_id.value,
-                live_free,
-                layers,
-                spec.total_layers,
-            )
-            return layers
-
     detected = _detect_gpu_vram_gb() if vram_gb is None else vram_gb
     if detected is not None and detected >= 5.5:
         return 99
