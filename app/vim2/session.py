@@ -14,6 +14,7 @@ from vim2.audio_frontend import (
     ProcessedAudioBuffer,
     PublicPlaceAudioProcessor,
 )
+from vim2.speaker_guard import SpeakerGuard
 from vim2.diagnostics import write_failure_audio, write_failure_case
 from vim2.draft import GpuGenerationLimitError
 from vim2.models import ModelId
@@ -107,6 +108,7 @@ class VoiceSession:
         draft_dir: Path | None = None,
         public_place_mode: bool = False,
         audio_processor: PublicPlaceAudioProcessor | None = None,
+        speaker_guard: SpeakerGuard | None = None,
     ) -> None:
         self._machine = state_machine
         self._recorder = recorder
@@ -142,6 +144,7 @@ class VoiceSession:
         self._two_pass_retry_pending = False
         self._public_place_mode = public_place_mode
         self._audio_processor = audio_processor
+        self._speaker_guard = speaker_guard
         self._processed_buffer = ProcessedAudioBuffer()
 
     @property
@@ -696,6 +699,8 @@ class VoiceSession:
         self._last_pass1_text = ""
         self._two_pass_session_id = self._segment_store.start_session()
         self._processed_buffer.reset()
+        if self._speaker_guard is not None:
+            self._speaker_guard.reset_session()
         if self._use_public_place_frontend():
             assert self._audio_processor is not None
             self._audio_processor.reset()
@@ -842,6 +847,26 @@ class VoiceSession:
             except (RuntimeError, ValueError) as exc:
                 self._segment_store.mark_failed(item.key, str(exc))
                 continue
+
+            if self._public_place_mode and self._speaker_guard is not None:
+                check = self._speaker_guard.verify_segment(
+                    audio.samples, audio.sample_rate
+                )
+                if not check.accepted:
+                    logging.getLogger(__name__).info(
+                        "Two-pass segment rejected by speaker guard: id=%d dur=%.2fs "
+                        "sim=%.3f source=%s | pass1=%r",
+                        item.key.segment_id,
+                        audio.duration_seconds,
+                        check.similarity if check.similarity is not None else -1.0,
+                        check.source,
+                        item.preview_text,
+                    )
+                    self._recorder.discard(audio)
+                    if self._segment_store.mark_finalized(item.key, ""):
+                        self._release_safe_pcm()
+                    continue
+
             t_refine = monotonic()
             try:
                 text = transcribe_segment(

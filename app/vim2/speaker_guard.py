@@ -1,0 +1,318 @@
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_SIMILARITY_THRESHOLD = 0.42
+MIN_VERIFY_SECONDS = 0.55
+MIN_ANCHOR_SECONDS = 0.80
+MIN_ENROLL_SECONDS = 0.80
+
+
+@dataclass(frozen=True, slots=True)
+class SpeakerProfile:
+    embedding: tuple[float, ...]
+    mic_speech_rms: float
+    mic_noise_rms: float
+    enrolled_at: str
+
+    def as_array(self) -> np.ndarray:
+        arr = np.asarray(self.embedding, dtype=np.float32)
+        norm = float(np.linalg.norm(arr))
+        return arr / norm if norm > 1e-8 else arr
+
+
+@dataclass(frozen=True, slots=True)
+class SpeakerCheckResult:
+    accepted: bool
+    similarity: float | None
+    source: str
+
+
+class SpeakerProfileStore:
+    """Atomic JSON persistence for the enrolled primary speaker voiceprint & mic levels."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def exists(self) -> bool:
+        return self._path.is_file()
+
+    def load(self) -> SpeakerProfile | None:
+        if not self._path.is_file():
+            return None
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            embedding = tuple(float(v) for v in raw["embedding"])
+            if not embedding:
+                return None
+            return SpeakerProfile(
+                embedding=embedding,
+                mic_speech_rms=float(raw.get("mic_speech_rms", 0.0)),
+                mic_noise_rms=float(raw.get("mic_noise_rms", 0.0)),
+                enrolled_at=str(raw.get("enrolled_at", "")),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to load speaker profile from %s: %s", self._path, exc
+            )
+            return None
+
+    def save(self, profile: SpeakerProfile) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "embedding": [float(v) for v in profile.embedding],
+            "mic_speech_rms": float(profile.mic_speech_rms),
+            "mic_noise_rms": float(profile.mic_noise_rms),
+            "enrolled_at": profile.enrolled_at,
+        }
+        tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        tmp.replace(self._path)
+
+    def clear(self) -> None:
+        try:
+            self._path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+class SpeakerGuard:
+    """Primary-speaker voiceprint lock using sherpa-onnx SpeakerEmbeddingExtractor.
+
+    In Public-Place Mode:
+    - If a user profile is enrolled, rejects Pass-2 segments whose voiceprint
+      similarity falls below `similarity_threshold`.
+    - If no profile is enrolled (zero-config fallback), locks onto the first
+      valid speech segment in the current recording session and filters out
+      interjections from different speakers during pauses.
+    - Gracefully disables itself if the ONNX speaker model is absent.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_path: Path | None,
+        profile_store: SpeakerProfileStore | None = None,
+        similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+        sherpa_module: Any | None = None,
+    ) -> None:
+        self._model_path = model_path
+        self._profile_store = profile_store
+        self._similarity_threshold = similarity_threshold
+        self._sherpa = sherpa_module
+        self._extractor: Any | None = None
+        self._enrolled_profile: SpeakerProfile | None = None
+        self._enrolled_vec: np.ndarray | None = None
+        self._session_anchor: np.ndarray | None = None
+
+        self._load_extractor()
+        self._load_profile()
+
+    @property
+    def is_available(self) -> bool:
+        return self._extractor is not None
+
+    @property
+    def has_enrolled_profile(self) -> bool:
+        return self._enrolled_vec is not None
+
+    @property
+    def enrolled_profile(self) -> SpeakerProfile | None:
+        return self._enrolled_profile
+
+    def _load_extractor(self) -> None:
+        path = self._model_path
+        if path is None or not path.is_file():
+            if path is not None:
+                logger.info(
+                    "Speaker embedding model not found at %s; speaker guard disabled",
+                    path,
+                )
+            self._extractor = None
+            return
+        try:
+            sherpa = self._sherpa
+            if sherpa is None:
+                import sherpa_onnx
+
+                sherpa = sherpa_onnx
+                self._sherpa = sherpa
+            cfg = sherpa.SpeakerEmbeddingExtractorConfig(
+                model=str(path),
+                num_threads=1,
+                provider="cpu",
+            )
+            self._extractor = sherpa.SpeakerEmbeddingExtractor(cfg)
+            logger.info("Speaker embedding extractor loaded from %s", path)
+        except Exception as exc:
+            logger.warning(
+                "Failed to load speaker embedding model at %s; speaker guard disabled: %s",
+                path,
+                exc,
+            )
+            self._extractor = None
+
+    def _load_profile(self) -> None:
+        if self._profile_store is None:
+            return
+        profile = self._profile_store.load()
+        if profile is not None:
+            self._enrolled_profile = profile
+            self._enrolled_vec = profile.as_array()
+            logger.info(
+                "Enrolled speaker profile loaded (speech_rms=%.5f noise_rms=%.5f)",
+                profile.mic_speech_rms,
+                profile.mic_noise_rms,
+            )
+
+    def reset_session(self) -> None:
+        self._session_anchor = None
+
+    def clear_enrollment(self) -> None:
+        self._enrolled_profile = None
+        self._enrolled_vec = None
+        self._session_anchor = None
+        if self._profile_store is not None:
+            self._profile_store.clear()
+
+    def enroll(
+        self, samples: np.ndarray, sample_rate: int = 16_000
+    ) -> SpeakerProfile:
+        if self._extractor is None:
+            raise RuntimeError(
+                "声纹模型未加载，请确认 .models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx 存在。"
+            )
+        pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
+        duration = pcm.size / max(1, sample_rate)
+        if duration < MIN_ENROLL_SECONDS:
+            raise ValueError("录音时长太短，请至少说话 1 秒以上再完成声线校准。")
+
+        speech_rms, noise_rms = self.measure_mic_levels(pcm, sample_rate)
+        if speech_rms < 1e-4:
+            raise ValueError("未检测到有效语音，请靠近麦克风说话后重试。")
+
+        vec = self._extract_embedding(pcm, sample_rate)
+        if vec is None:
+            raise RuntimeError("无法提取有效声纹特征，请重新录制 5 秒校准语音。")
+
+        profile = SpeakerProfile(
+            embedding=tuple(float(v) for v in vec.tolist()),
+            mic_speech_rms=speech_rms,
+            mic_noise_rms=noise_rms,
+            enrolled_at=datetime.now(timezone.utc).isoformat(),
+        )
+        self._enrolled_profile = profile
+        self._enrolled_vec = vec
+        if self._profile_store is not None:
+            self._profile_store.save(profile)
+        logger.info(
+            "Speaker profile enrolled: dim=%d speech_rms=%.5f noise_rms=%.5f",
+            vec.size,
+            speech_rms,
+            noise_rms,
+        )
+        return profile
+
+    def verify_segment(
+        self, samples: np.ndarray, sample_rate: int = 16_000
+    ) -> SpeakerCheckResult:
+        if self._extractor is None:
+            return SpeakerCheckResult(True, None, "disabled")
+
+        pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
+        duration = pcm.size / max(1, sample_rate)
+        if duration < MIN_VERIFY_SECONDS:
+            return SpeakerCheckResult(True, None, "too_short")
+
+        vec = self._extract_embedding(pcm, sample_rate)
+        if vec is None:
+            return SpeakerCheckResult(True, None, "unextractable")
+
+        if self._enrolled_vec is not None:
+            sim = self._cosine_similarity(self._enrolled_vec, vec)
+            accepted = sim >= self._similarity_threshold
+            return SpeakerCheckResult(
+                accepted=accepted,
+                similarity=sim,
+                source="enrolled_match" if accepted else "enrolled_rejected",
+            )
+
+        # Zero-config session anchor fallback when no profile is enrolled yet.
+        if self._session_anchor is None:
+            if duration >= MIN_ANCHOR_SECONDS:
+                self._session_anchor = vec
+                return SpeakerCheckResult(True, 1.0, "session_anchor_set")
+            return SpeakerCheckResult(True, None, "awaiting_anchor")
+
+        sim = self._cosine_similarity(self._session_anchor, vec)
+        accepted = sim >= self._similarity_threshold
+        if accepted:
+            # Gently adapt the session anchor toward confirmed primary speech.
+            blended = 0.85 * self._session_anchor + 0.15 * vec
+            norm = float(np.linalg.norm(blended))
+            if norm > 1e-8:
+                self._session_anchor = (blended / norm).astype(np.float32)
+        return SpeakerCheckResult(
+            accepted=accepted,
+            similarity=sim,
+            source="session_match" if accepted else "session_rejected",
+        )
+
+    def _extract_embedding(
+        self, pcm: np.ndarray, sample_rate: int
+    ) -> np.ndarray | None:
+        if self._extractor is None or pcm.size == 0:
+            return None
+        try:
+            stream = self._extractor.create_stream()
+            stream.accept_waveform(sample_rate=sample_rate, waveform=pcm)
+            stream.input_finished()
+            if not self._extractor.is_ready(stream):
+                return None
+            raw = np.asarray(self._extractor.compute(stream), dtype=np.float32)
+            norm = float(np.linalg.norm(raw))
+            if norm <= 1e-8 or not np.all(np.isfinite(raw)):
+                return None
+            return (raw / norm).astype(np.float32)
+        except Exception as exc:
+            logger.warning("Speaker embedding extraction failed: %s", exc)
+            return None
+
+    @staticmethod
+    def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+        denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+        if denom <= 1e-8:
+            return 0.0
+        return float(np.dot(a, b) / denom)
+
+    @staticmethod
+    def measure_mic_levels(
+        pcm: np.ndarray, sample_rate: int = 16_000
+    ) -> tuple[float, float]:
+        """Return (speech_rms_p75, noise_rms_p15) over 20ms frames."""
+        win = max(1, int(sample_rate * 0.02))
+        n = pcm.size // win
+        if n == 0:
+            rms = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2))) if pcm.size else 0.0
+            return rms, rms
+        frames = pcm[: n * win].reshape(n, win).astype(np.float64)
+        rms_vals = np.sqrt(np.mean(frames * frames, axis=1))
+        noise_rms = float(np.percentile(rms_vals, 15))
+        speech_rms = float(np.percentile(rms_vals, 75))
+        return speech_rms, noise_rms

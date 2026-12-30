@@ -111,6 +111,9 @@ class AppController:
         open_hotwords_file: Callable[[], bool] = lambda: False,
         preflight_check: Callable[[ModelId], PreflightResult] | None = None,
         polish_server: PolishServerLifecycle | None = None,
+        enroll_speaker: Callable[[], object] | None = None,
+        clear_speaker: Callable[[], None] | None = None,
+        speaker_status_provider: Callable[[], tuple[bool, bool]] | None = None,
     ) -> None:
         self._machine = machine
         self._settings = settings
@@ -123,6 +126,9 @@ class AppController:
         self._restart_application = restart_application
         self._open_hotwords_file = open_hotwords_file
         self._polish_server = polish_server
+        self._enroll_speaker = enroll_speaker
+        self._clear_speaker = clear_speaker
+        self._speaker_status_provider = speaker_status_provider
         if preflight_check is not None:
             self._preflight_check: Callable[[ModelId], PreflightResult] | None = (
                 preflight_check
@@ -744,6 +750,71 @@ class AppController:
         if render_fn is not None:
             render_fn(self.public_place_mode)
 
+    def _render_speaker_enrollment(self) -> None:
+        render_fn = getattr(self._view, "render_speaker_enrollment", None)
+        if render_fn is None or self._speaker_status_provider is None:
+            return
+        enrolled, available = self._speaker_status_provider()
+        render_fn(enrolled=enrolled, available=available)
+
+    def enroll_speaker_voice(self) -> None:
+        if (
+            self._shutting_down
+            or self.state is not AppState.READY
+            or self._operation_busy
+            or self._enroll_speaker is None
+        ):
+            return
+        self._operation_busy = True
+        show_progress = getattr(
+            self._view, "show_speaker_enrollment_progress", None
+        )
+        if callable(show_progress):
+            show_progress()
+        self._runner.submit(
+            self._enroll_speaker,
+            self._on_speaker_enrolled,
+            self._on_speaker_enroll_error,
+        )
+
+    def _on_speaker_enrolled(self, result: object) -> None:
+        del result
+        self._operation_busy = False
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
+        self._render_speaker_enrollment()
+        show_result = getattr(
+            self._view, "show_speaker_enrollment_result", None
+        )
+        if callable(show_result):
+            show_result(enrolled=True)
+        self._reload_pending_hotwords()
+
+    def _on_speaker_enroll_error(self, error: Exception) -> None:
+        self._operation_busy = False
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
+        self._render_speaker_enrollment()
+        self._view.hide_overlay()
+        self._view.show_error(f"声线校准失败：{error}")
+        self._reload_pending_hotwords()
+
+    def clear_speaker_voice(self) -> None:
+        if (
+            self._shutting_down
+            or self.state is not AppState.READY
+            or self._operation_busy
+            or self._clear_speaker is None
+        ):
+            return
+        self._clear_speaker()
+        self._render_speaker_enrollment()
+        show_result = getattr(
+            self._view, "show_speaker_enrollment_result", None
+        )
+        if callable(show_result):
+            show_result(enrolled=False)
+
     def begin_shutdown(self) -> None:
         self._shutting_down = True
         self._preview_pending = False
@@ -773,4 +844,5 @@ class AppController:
         self._view.render_state(self.state, self.selected_model)
         self._render_polish()
         self._render_public_place_mode()
+        self._render_speaker_enrollment()
         self._reload_pending_hotwords()

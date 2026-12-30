@@ -164,15 +164,19 @@ curl.exe -fL -o .\.models\llm-polish\Qwen3-1.7B-Q4_K_M.gguf "https://modelscope.
    - 启动 VIM2 后，右键托盘图标 → **“文字润色”**，可直接在 `关闭 / CPU / GPU` 之间即时切换，仅在后台重启 `llama-server`，无需重启 VIM2。
    - 也可以在 `config\settings.json`（或 `~/.vim2/settings.local.json`）中预设 `polish_device`（`off` / `cpu` / `gpu`）、`polish_model`（`qwen3-1.7b-q4`）和 `polish_timeout_ms`（默认 `10000`，已有配置不自动改写）。
 
-### D. 公共场所模式（Whisper Mode）神经降噪模型（可选，CPU / GPU 共用）
+### D. 公共场所模式（Whisper Mode）降噪与主讲人声纹模型（可选，CPU / GPU 共用）
 
-在咖啡馆、办公室等背景杂音较多或旁人比本人说话更响的环境下，可在托盘菜单开启 **“公共场所模式（轻声优先）”**。为进一步增强对非平稳杂音（键盘声、器皿声、人群底噪）的压制，建议放置 `sherpa-onnx` 官方的轻量级 GTCRN 降噪模型（仅约 523 KB，不下载也会自动降级为纯 DSP 流程，不影响启动或录音）：
+在咖啡馆、办公室等背景杂音较多或停顿期间有旁人插话的环境下，可在托盘菜单开启 **“公共场所模式（轻声优先）”**，并可配合以下两个可选轻量模型（缺失时自动平滑降级，不影响启动或录音）：
+
+1. **GTCRN 在线神经降噪模型**（约 523 KB，压制键盘、器皿、空调等平稳与非平稳底噪）→ `.models\gtcrn_simple.onnx`
+2. **3D-Speaker CAM++ 中文声纹模型**（约 27 MB，用于主讲人声线锁定与停顿期旁人插话过滤）→ `.models\3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx`
 
 ```powershell
 curl.exe -fSL -o .\.models\gtcrn_simple.onnx "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx"
+curl.exe -fSL -o .\.models\3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 ```
 
-放置到 `.models\gtcrn_simple.onnx` 后重启 VIM2 即可自动启用，无需安装任何新 Python 依赖。
+放置后重启 VIM2 即可自动启用，无需安装任何新 Python 依赖。在托盘菜单点击 **“校准本人声线（5秒）”** 对着当前麦克风说话 5 秒，即可一次完成本人声纹录入与麦克风响度自适应校准（保存至 `config\speaker_profile.json`）。
 
 ## 7. 检查安装
 

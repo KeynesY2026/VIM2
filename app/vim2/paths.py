@@ -32,6 +32,14 @@ class AppPaths:
     def denoiser_model_path(self) -> Path:
         return self.models_dir / "gtcrn_simple.onnx"
 
+    @property
+    def speaker_model_path(self) -> Path:
+        return self.models_dir / "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+
+    @property
+    def speaker_profile_file(self) -> Path:
+        return self.config_dir / "speaker_profile.json"
+
     @classmethod
     def from_root(cls, root: Path) -> AppPaths:
         resolved = root.resolve()

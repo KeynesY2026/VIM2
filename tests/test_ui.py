@@ -820,5 +820,15 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
     view.overlay.set_recording(preview="测试")
     assert view.overlay.status_text == "正在录音"
     assert "公共场所模式" not in view.tray.toolTip()
+
+    view.render_state(AppState.READY, ModelId.CPU)
+    view.render_speaker_enrollment(enrolled=False, available=True)
+    assert view.enroll_speaker_action.text() == "校准本人声线（5秒）"
+    assert view.enroll_speaker_action.isEnabled()
+    assert not view.clear_speaker_action.isEnabled()
+
+    view.render_speaker_enrollment(enrolled=True, available=True)
+    assert view.enroll_speaker_action.text() == "重新校准本人声线（已录入）"
+    assert view.clear_speaker_action.isEnabled()
     view.overlay.close()
 

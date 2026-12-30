@@ -1315,6 +1315,101 @@ def test_voice_session_normal_mode_bypasses_processor() -> None:
     assert session.stop() == "正常语音"
 
 
+def test_voice_session_public_place_mode_drops_bystander_segment_via_speaker_guard() -> None:
+    from vim2.speaker_guard import SpeakerCheckResult
+
+    class _FakeGuard:
+        def __init__(self) -> None:
+            self.resets = 0
+
+        def reset_session(self) -> None:
+            self.resets += 1
+
+        def verify_segment(self, samples: np.ndarray, sample_rate: int = 16_000):
+            del sample_rate
+            # Reject negative-sign bystander audio, accept positive primary audio
+            accepted = float(np.mean(samples)) >= 0.0
+            return SpeakerCheckResult(
+                accepted=accepted,
+                similarity=0.85 if accepted else 0.12,
+                source="enrolled_match" if accepted else "enrolled_rejected",
+            )
+
+    class _FakeTwoPassRecorder:
+        def __init__(self) -> None:
+            self._samples = np.full(16_000, -0.05, dtype=np.float32)
+            self.captured_frames = len(self._samples)
+            self.base_frame = 0
+
+        def start(self) -> None:
+            pass
+
+        def seal(self) -> None:
+            pass
+
+        def read_range(self, start_frame: int, end_frame: int) -> AudioArtifact:
+            return AudioArtifact(
+                self._samples[start_frame:end_frame].copy(),
+                16_000,
+                start_frame=start_frame,
+            )
+
+        def release_before(self, frame_index: int) -> int:
+            del frame_index
+            return 0
+
+        def stop(self) -> AudioArtifact:
+            return AudioArtifact(self._samples.copy(), 16_000, start_frame=0)
+
+        def cancel(self) -> None:
+            pass
+
+        def discard(self, artifact: AudioArtifact) -> None:
+            del artifact
+
+    asr_calls: list[int] = []
+
+    class _FakeTwoPassRecognizer:
+        supports_live_draft = False
+        supports_two_pass = True
+        preview_engine = None
+
+        def debug_context(self) -> dict[str, object]:
+            return {}
+
+        def transcribe_segment(
+            self, artifact: AudioArtifact, model_id: ModelId, cancel_event=None
+        ) -> str:
+            del model_id, cancel_event
+            asr_calls.append(artifact.frame_count)
+            return "旁人插话"
+
+        def transcribe(
+            self, artifact: AudioArtifact, model_id: ModelId, cancel_event=None
+        ) -> str:
+            return self.transcribe_segment(artifact, model_id, cancel_event=cancel_event)
+
+    guard = _FakeGuard()
+    paster = FakePaster()
+    session = VoiceSession(
+        _ready_machine(),
+        _FakeTwoPassRecorder(),
+        _FakeTwoPassRecognizer(),
+        paster,
+        public_place_mode=True,
+        speaker_guard=guard,
+    )
+    session.start(target_window=1, model_id=ModelId.CPU)
+    session.preview()
+    result = session.stop()
+
+    assert guard.resets == 1
+    assert asr_calls == []
+    assert result == ""
+    assert paster.calls == []
+
+
+
 
 def test_microphone_stop_failure_returns_session_to_ready(
     tmp_path: Path,

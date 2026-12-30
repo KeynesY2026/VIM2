@@ -477,10 +477,16 @@ class DesktopView:
             action.setCheckable(True)
         self.polish_off_action.setChecked(True)
         self._rendered_public_place_mode = False
+        self._rendered_speaker_enrolled = False
+        self._rendered_speaker_available = False
         self.public_place_mode_action = QAction("公共场所模式（轻声优先）")
         self.public_place_mode_action.setCheckable(True)
         self.public_place_mode_action.setChecked(False)
         self.public_place_mode_action.setEnabled(False)
+        self.enroll_speaker_action = QAction("校准本人声线（5秒）")
+        self.enroll_speaker_action.setEnabled(False)
+        self.clear_speaker_action = QAction("清除本人声线")
+        self.clear_speaker_action.setEnabled(False)
         self.open_hotwords_action = QAction("打开热词文件")
         self.reload_hotwords_action = QAction("重新加载热词")
         self.about_action = QAction("关于")
@@ -493,6 +499,8 @@ class DesktopView:
         self.polish_menu.addAction(self.polish_cpu_action)
         self.polish_menu.addAction(self.polish_gpu_action)
         self.menu.addAction(self.public_place_mode_action)
+        self.menu.addAction(self.enroll_speaker_action)
+        self.menu.addAction(self.clear_speaker_action)
         self.menu.addSeparator()
         self.menu.addAction(self.open_hotwords_action)
         self.menu.addAction(self.reload_hotwords_action)
@@ -561,6 +569,16 @@ class DesktopView:
             lambda checked=False: getattr(
                 controller, "set_public_place_mode", lambda _v: None
             )(bool(checked))
+        )
+        self.enroll_speaker_action.triggered.connect(
+            lambda: getattr(
+                controller, "enroll_speaker_voice", lambda: None
+            )()
+        )
+        self.clear_speaker_action.triggered.connect(
+            lambda: getattr(
+                controller, "clear_speaker_voice", lambda: None
+            )()
         )
         self.open_hotwords_action.triggered.connect(
             controller.open_hotwords_file
@@ -831,6 +849,49 @@ class DesktopView:
         self.overlay.show_for_window()
         self._polish_feedback_timer.start()
 
+    def render_speaker_enrollment(
+        self, *, enrolled: bool, available: bool
+    ) -> None:
+        self._rendered_speaker_enrolled = bool(enrolled)
+        self._rendered_speaker_available = bool(available)
+        can_operate = self._rendered_state is AppState.READY
+        if not available:
+            self.enroll_speaker_action.setText("校准本人声线（缺少声纹模型）")
+        elif enrolled:
+            self.enroll_speaker_action.setText("重新校准本人声线（已录入）")
+        else:
+            self.enroll_speaker_action.setText("校准本人声线（5秒）")
+        self.enroll_speaker_action.setEnabled(can_operate and available)
+        self.clear_speaker_action.setEnabled(can_operate and enrolled)
+
+    def show_speaker_enrollment_progress(self) -> None:
+        self._polish_feedback_timer.stop()
+        self._polish_feedback_pending = True
+        self.overlay.set_message(
+            "正在校准本人声线",
+            "请对着麦克风正常或轻声说话 5 秒",
+            dot_color=QColor(220, 50, 50),
+        )
+        self.overlay.show_for_window()
+
+    def show_speaker_enrollment_result(self, *, enrolled: bool) -> None:
+        self._polish_feedback_timer.stop()
+        self._polish_feedback_pending = True
+        if enrolled:
+            self.overlay.set_message(
+                "本人声线已校准",
+                "公共场所模式将优先保留你的声线",
+                dot_color=QColor(60, 180, 75),
+            )
+        else:
+            self.overlay.set_message(
+                "已清除本人声线",
+                "",
+                dot_color=QColor(60, 180, 75),
+            )
+        self.overlay.show_for_window()
+        self._polish_feedback_timer.start()
+
     def render_state(self, state: AppState, model_id: ModelId) -> None:
         state_changed = state is not self._rendered_state
         model_changed = model_id is not self._rendered_model
@@ -885,6 +946,10 @@ class DesktopView:
         self._rendered_model = model_id
         if state_changed:
             self._refresh_polish_menu()
+            self.render_speaker_enrollment(
+                enrolled=self._rendered_speaker_enrolled,
+                available=self._rendered_speaker_available,
+            )
 
     def start_recording_timers(
         self,

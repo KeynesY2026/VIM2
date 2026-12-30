@@ -4,6 +4,7 @@ import ctypes
 import logging
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
@@ -42,6 +43,7 @@ from vim2.postprocessing import create_text_postprocessor
 from vim2.preflight import PreflightChecker
 from vim2.recognizer import QwenRecognizer, TranscriptionCancelled
 from vim2.session import VoiceSession
+from vim2.speaker_guard import SpeakerGuard, SpeakerProfileStore
 from vim2.state import AppState, StateMachine
 from vim2.ui import DesktopView
 from vim2.win32 import user32
@@ -297,6 +299,43 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
     audio_processor = PublicPlaceAudioProcessor(
         denoiser_model_path=paths.denoiser_model_path
     )
+    speaker_guard = SpeakerGuard(
+        model_path=paths.speaker_model_path,
+        profile_store=SpeakerProfileStore(paths.speaker_profile_file),
+    )
+    if speaker_guard.enrolled_profile is not None:
+        audio_processor.calibrate_microphone(
+            noise_rms=speaker_guard.enrolled_profile.mic_noise_rms,
+            speech_rms=speaker_guard.enrolled_profile.mic_speech_rms,
+        )
+
+    def _enroll_speaker_sample() -> object:
+        recorder.start()
+        try:
+            time.sleep(5.0)
+            artifact = recorder.stop()
+        except Exception:
+            try:
+                recorder.cancel()
+            except Exception:
+                pass
+            raise
+        try:
+            profile = speaker_guard.enroll(
+                artifact.samples, artifact.sample_rate
+            )
+            audio_processor.calibrate_microphone(
+                noise_rms=profile.mic_noise_rms,
+                speech_rms=profile.mic_speech_rms,
+            )
+            return profile
+        finally:
+            recorder.discard(artifact)
+
+    def _clear_speaker_sample() -> None:
+        speaker_guard.clear_enrollment()
+        audio_processor.reset_calibration()
+
     session = VoiceSession(
         machine,
         recorder,
@@ -310,6 +349,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         ),
         public_place_mode=settings.public_place_mode,
         audio_processor=audio_processor,
+        speaker_guard=speaker_guard,
     )
     runner = QtTaskRunner()
     hotword_editor = HotwordEditorProcess(paths.hotwords_file)
@@ -328,6 +368,12 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             model_id, check_cuda=False
         ),
         polish_server=polish_server,
+        enroll_speaker=_enroll_speaker_sample,
+        clear_speaker=_clear_speaker_sample,
+        speaker_status_provider=lambda: (
+            speaker_guard.has_enrolled_profile,
+            speaker_guard.is_available,
+        ),
     )
     hotword_editor.changed.connect(controller.hotwords_file_changed)
     bridge.toggle_requested.connect(controller.toggle_recording)

@@ -231,3 +231,15 @@ def test_processed_audio_buffer_append_read_range_and_release_before() -> None:
     buf.reset()
     assert buf.captured_frames == 0
     assert buf.base_frame == 0
+
+
+def test_processor_calibrate_microphone_adapts_noise_floor_and_activate_threshold() -> None:
+    proc = PublicPlaceAudioProcessor(denoiser_model_path=None)
+    proc.calibrate_microphone(noise_rms=0.002, speech_rms=0.08)
+    assert proc.effective_noise_floor_rms == pytest.approx(0.005)
+    assert proc.effective_activate_below_rms == pytest.approx(0.025)
+
+    proc.reset_calibration()
+    assert proc.effective_noise_floor_rms == pytest.approx(0.0003)
+    assert proc.effective_activate_below_rms == pytest.approx(0.015)
+

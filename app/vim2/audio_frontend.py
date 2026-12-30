@@ -122,6 +122,10 @@ class PublicPlaceAudioProcessor:
         self._gate_hold_remaining = 0
         self._agc_gain = 1.0
         self._speech_env_rms = 0.0
+        self._adaptive_noise_floor = self._config.agc_noise_floor_rms
+        self._adaptive_activate_below = self._config.agc_activate_below_rms
+        self._calibrated_externally = False
+        self._min_frame_rms: float | None = None
         self._total_frames = 0
         self._loud_gated_frames = 0
         self._raw_rms_samples: list[float] = []
@@ -130,6 +134,43 @@ class PublicPlaceAudioProcessor:
     @property
     def backend_name(self) -> str:
         return self._backend
+
+    @property
+    def effective_noise_floor_rms(self) -> float:
+        return self._adaptive_noise_floor
+
+    @property
+    def effective_activate_below_rms(self) -> float:
+        return self._adaptive_activate_below
+
+    def calibrate_microphone(
+        self,
+        *,
+        noise_rms: float,
+        speech_rms: float | None = None,
+    ) -> None:
+        """Adapt AGC thresholds to the measured microphone noise floor & speech level."""
+        self._adaptive_noise_floor = max(
+            self._config.agc_noise_floor_rms,
+            min(0.01, float(noise_rms) * 2.5),
+        )
+        if speech_rms is not None and speech_rms > 0.0:
+            self._adaptive_activate_below = max(
+                0.006,
+                min(0.025, float(speech_rms) * 0.45),
+            )
+        self._calibrated_externally = True
+        logger.info(
+            "Public-place frontend calibrated: noise_floor=%.5f activate_below=%.5f",
+            self._adaptive_noise_floor,
+            self._adaptive_activate_below,
+        )
+
+    def reset_calibration(self) -> None:
+        self._adaptive_noise_floor = self._config.agc_noise_floor_rms
+        self._adaptive_activate_below = self._config.agc_activate_below_rms
+        self._calibrated_externally = False
+        self._min_frame_rms = None
 
     def _load_denoiser(self) -> None:
         path = self._denoiser_model_path
@@ -171,6 +212,9 @@ class PublicPlaceAudioProcessor:
         self._gate_hold_remaining = 0
         self._agc_gain = 1.0
         self._speech_env_rms = 0.0
+        if not self._calibrated_externally:
+            self._adaptive_noise_floor = self._config.agc_noise_floor_rms
+            self._min_frame_rms = None
         self._denoiser_pending = np.empty(0, dtype=np.float32)
         self._denoiser_started = False
         self._total_frames = 0
@@ -346,13 +390,22 @@ class PublicPlaceAudioProcessor:
             if not is_loud:
                 env_alpha = env_attack if rms > env else env_release
                 env = env + env_alpha * (rms - env)
+                if not self._calibrated_externally and 1e-6 < rms < 0.003:
+                    if self._min_frame_rms is None or rms < self._min_frame_rms:
+                        self._min_frame_rms = rms
+                    else:
+                        self._min_frame_rms = 0.995 * self._min_frame_rms + 0.005 * rms
+                    self._adaptive_noise_floor = max(
+                        cfg.agc_noise_floor_rms,
+                        min(0.002, self._min_frame_rms * 2.0),
+                    )
 
             # Only lift genuinely quiet whisper utterances; keep normal/close-mic
             # speech flat at 1.0x to avoid pumping syllable valleys.
             if (
                 is_loud
-                or env < cfg.agc_noise_floor_rms
-                or env >= cfg.agc_activate_below_rms
+                or env < self._adaptive_noise_floor
+                or env >= self._adaptive_activate_below
             ):
                 target_gain = 1.0
             else:
