@@ -43,7 +43,8 @@ class PolishModelSpec:
     filename: str
     gpu_layers_4gb: int
     total_layers: int = 28
-    full_gpu_vram_gb: float = 1.5
+    full_gpu_vram_gb: float = 1.35
+    base_gpu_vram_gb: float = 0.25
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +64,8 @@ POLISH_MODEL_SPECS: dict[PolishModelId, PolishModelSpec] = {
         filename="Qwen3-1.7B-Q4_K_M.gguf",
         gpu_layers_4gb=22,
         total_layers=28,
-        full_gpu_vram_gb=1.5,
+        full_gpu_vram_gb=1.35,
+        base_gpu_vram_gb=0.25,
     ),
     PolishModelId.QWEN3_4B: PolishModelSpec(
         model_id=PolishModelId.QWEN3_4B,
@@ -71,7 +73,8 @@ POLISH_MODEL_SPECS: dict[PolishModelId, PolishModelSpec] = {
         filename="Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
         gpu_layers_4gb=16,
         total_layers=36,
-        full_gpu_vram_gb=3.0,
+        full_gpu_vram_gb=2.75,
+        base_gpu_vram_gb=0.28,
     ),
 }
 
@@ -80,6 +83,8 @@ DEFAULT_POLISH_MODEL = PolishModelId.QWEN3_1_7B
 DEFAULT_POLISH_TIMEOUT_MS = 10_000
 MIN_POLISH_TIMEOUT_MS = 500
 MAX_POLISH_TIMEOUT_MS = 30_000
+DEFAULT_VRAM_RESERVE_GB = 0.25
+SEPARATION_VRAM_RESERVE_GB = 0.55
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 _DIGIT_SEQUENCE_RE = re.compile(r"\d+(?:\.\d+)?")
@@ -242,7 +247,60 @@ def _detect_gpu_vram_gb() -> float | None:
         return None
 
 
+def _query_nvidia_smi_free_vram_gb() -> float | None:
+    creationflags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if sys.platform == "win32"
+        else 0
+    )
+    try:
+        completed = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+            creationflags=creationflags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    for line in completed.stdout.splitlines():
+        token = line.strip()
+        if not token:
+            continue
+        try:
+            free_mib = float(token)
+        except ValueError:
+            continue
+        if free_mib >= 0.0:
+            return free_mib / 1024.0
+    return None
+
+
 def _detect_free_gpu_vram_gb() -> float | None:
+    # Flush unreferenced PyTorch cache blocks first so physical free VRAM
+    # reflects what llama-server can actually allocate.
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+        except Exception:
+            pass
+
+    # Prefer physical GPU free VRAM from nvidia-smi over torch.cuda.mem_get_info:
+    # on Windows WDDM, cudaMemGetInfo reports a discounted per-process budget
+    # (~500-650 MiB below actual free VRAM) even when no display runs on the GPU.
+    smi_free = _query_nvidia_smi_free_vram_gb()
+    if smi_free is not None:
+        return smi_free
+
     try:
         import torch  # type: ignore[import-not-found]
     except ImportError:
@@ -261,6 +319,7 @@ def _select_gpu_layers(
     vram_gb: float | None = None,
     *,
     free_vram_gb: float | None = None,
+    reserve_vram_gb: float | None = None,
 ) -> int:
     # Prefer live available free VRAM when no explicit total vram_gb override is given.
     if vram_gb is None:
@@ -268,21 +327,48 @@ def _select_gpu_layers(
             _detect_free_gpu_vram_gb() if free_vram_gb is None else free_vram_gb
         )
         if live_free is not None:
-            headroom_gb = 0.35
+            headroom_gb = (
+                DEFAULT_VRAM_RESERVE_GB
+                if reserve_vram_gb is None
+                else max(0.0, reserve_vram_gb)
+            )
             usable_gb = max(0.0, live_free - headroom_gb)
             if usable_gb >= spec.full_gpu_vram_gb:
                 logger.info(
-                    "GPU polish auto-offload: model=%s free_vram=%.2fGB -> full GPU (-ngl 99)",
+                    "GPU polish auto-offload: model=%s free_vram=%.2fGB reserve=%.2fGB usable=%.2fGB -> full GPU (-ngl 99)",
                     spec.model_id.value,
                     live_free,
+                    headroom_gb,
+                    usable_gb,
                 )
                 return 99
-            ratio = usable_gb / max(spec.full_gpu_vram_gb, 0.1)
-            layers = max(0, min(spec.total_layers, int(spec.total_layers * ratio)))
+            if usable_gb <= spec.base_gpu_vram_gb:
+                logger.info(
+                    "GPU polish auto-offload: model=%s free_vram=%.2fGB reserve=%.2fGB usable=%.2fGB -> CPU only (-ngl 0/%d)",
+                    spec.model_id.value,
+                    live_free,
+                    headroom_gb,
+                    usable_gb,
+                    spec.total_layers,
+                )
+                return 0
+            layer_budget_gb = usable_gb - spec.base_gpu_vram_gb
+            layer_span_gb = max(
+                spec.full_gpu_vram_gb - spec.base_gpu_vram_gb, 0.1
+            )
+            layers = max(
+                0,
+                min(
+                    spec.total_layers,
+                    int(spec.total_layers * (layer_budget_gb / layer_span_gb)),
+                ),
+            )
             logger.info(
-                "GPU polish auto-offload: model=%s free_vram=%.2fGB -> hybrid (-ngl %d/%d)",
+                "GPU polish auto-offload: model=%s free_vram=%.2fGB reserve=%.2fGB usable=%.2fGB -> hybrid (-ngl %d/%d)",
                 spec.model_id.value,
                 live_free,
+                headroom_gb,
+                usable_gb,
                 layers,
                 spec.total_layers,
             )
@@ -431,12 +517,16 @@ class LlamaServerManager:
         health_checker: Callable[[str], bool] = _check_health,
         startup_timeout_seconds: float = _SERVER_STARTUP_TIMEOUT_SECONDS,
         vram_gb_provider: Callable[[], float | None] | None = None,
+        free_vram_gb_provider: Callable[[], float | None] | None = None,
+        reserve_vram_gb_provider: Callable[[], float] | None = None,
     ) -> None:
         self._paths = paths
         self._process_starter = process_starter
         self._health_checker = health_checker
         self._startup_timeout_seconds = startup_timeout_seconds
         self._vram_gb_provider = vram_gb_provider
+        self._free_vram_gb_provider = free_vram_gb_provider
+        self._reserve_vram_gb_provider = reserve_vram_gb_provider
         self._lock = threading.RLock()
         self._process: subprocess.Popen[bytes] | None = None
         self._job: _WindowsJobObject | None = None
@@ -512,7 +602,22 @@ class LlamaServerManager:
                 if self._vram_gb_provider is not None
                 else None
             )
-            gpu_layers = _select_gpu_layers(spec, override_vram)
+            free_vram = (
+                self._free_vram_gb_provider()
+                if self._free_vram_gb_provider is not None
+                else None
+            )
+            reserve_vram = (
+                self._reserve_vram_gb_provider()
+                if self._reserve_vram_gb_provider is not None
+                else None
+            )
+            gpu_layers = _select_gpu_layers(
+                spec,
+                override_vram,
+                free_vram_gb=free_vram,
+                reserve_vram_gb=reserve_vram,
+            )
             self._active_gpu_layers = gpu_layers
             command.extend(["-ngl", str(gpu_layers)])
         return command

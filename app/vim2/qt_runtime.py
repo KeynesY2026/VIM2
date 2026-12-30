@@ -38,6 +38,8 @@ from vim2.hotwords import HotwordRepository
 from vim2.models import ModelId
 from vim2.paths import AppPaths
 from vim2.polish import (
+    DEFAULT_VRAM_RESERVE_GB,
+    SEPARATION_VRAM_RESERVE_GB,
     LlamaServerManager,
     LocalLlmPolisher,
     has_llama_cuda_backend,
@@ -294,17 +296,6 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
     polish_bridge = _PolishBridge()
     polish_bridge.polishing_started.connect(view.show_polishing)
     polish_bridge.polishing_finished.connect(view.show_polish_result)
-    polish_server = LlamaServerManager(paths)
-    polisher = LocalLlmPolisher(
-        polish_server,
-        hotwords_provider=lambda: HotwordRepository(
-            paths.hotwords_file
-        ).load().entries,
-        prompt_path=paths.polish_prompt_file,
-        timeout_ms=settings.polish_timeout_ms,
-        on_polishing=polish_bridge.polishing_started.emit,
-        on_polished=polish_bridge.polishing_finished.emit,
-    )
     initial_level = settings.public_place_level
     if (
         initial_level is PublicPlaceLevel.SEPARATION
@@ -349,6 +340,24 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         from vim2.mossformer_engine import MossFormerGpuSeparator
 
         gpu_separator = MossFormerGpuSeparator(paths.separator_model_path)
+    polish_server = LlamaServerManager(
+        paths,
+        reserve_vram_gb_provider=lambda: (
+            SEPARATION_VRAM_RESERVE_GB
+            if gpu_separator is not None and gpu_separator.is_loaded
+            else DEFAULT_VRAM_RESERVE_GB
+        ),
+    )
+    polisher = LocalLlmPolisher(
+        polish_server,
+        hotwords_provider=lambda: HotwordRepository(
+            paths.hotwords_file
+        ).load().entries,
+        prompt_path=paths.polish_prompt_file,
+        timeout_ms=settings.polish_timeout_ms,
+        on_polishing=polish_bridge.polishing_started.emit,
+        on_polished=polish_bridge.polishing_finished.emit,
+    )
     segment_preparer = PublicPlaceSegmentPreparer(
         speaker_guard,
         separator=gpu_separator,

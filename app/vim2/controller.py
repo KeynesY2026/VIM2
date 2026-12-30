@@ -918,6 +918,7 @@ class AppController:
         persist: bool,
         show_feedback: bool,
     ) -> None:
+        previous_level = self._settings.public_place_level
         enabled = level is not PublicPlaceLevel.OFF
         self._settings = replace(
             self._settings,
@@ -960,6 +961,21 @@ class AppController:
                 )
                 if callable(show_feedback_fn):
                     show_feedback_fn(enabled)
+        if (
+            previous_level is PublicPlaceLevel.SEPARATION
+            and level is not PublicPlaceLevel.SEPARATION
+            and self.polish_device is PolishDevice.GPU
+            and self._polish_server is not None
+            and self.state is AppState.READY
+            and not self._operation_busy
+        ):
+            self._apply_polish_configuration(
+                self.polish_device,
+                self.polish_model,
+                persist=False,
+                startup=False,
+                force_restart=True,
+            )
 
     def _preload_separation_async(
         self, *, startup: bool, show_feedback: bool = True
@@ -989,6 +1005,12 @@ class AppController:
             )
             return
 
+        restart_gpu_polish = (
+            not startup
+            and self._polish_server is not None
+            and self.polish_device is PolishDevice.GPU
+            and self._polish_server.is_running
+        )
         self._operation_busy = True
         self._set_view_busy("正在加载强力分离模型")
         show_loading = getattr(self._view, "show_separation_loading", None)
@@ -996,6 +1018,9 @@ class AppController:
             show_loading()
 
         def _work() -> bool:
+            # Always keep GPU load order: ASR -> MossFormer2 -> GPU polish.
+            if restart_gpu_polish and self._polish_server is not None:
+                self._polish_server.stop()
             ok, err = load_fn(retry=not startup)
             if not ok:
                 raise RuntimeError(err)
@@ -1004,15 +1029,23 @@ class AppController:
         self._runner.submit(
             _work,
             lambda _res: self._on_separation_loaded(
-                startup=startup, show_feedback=show_feedback
+                startup=startup,
+                show_feedback=show_feedback,
+                restart_gpu_polish=restart_gpu_polish,
             ),
             lambda error: self._on_separation_load_error(
-                error, startup=startup
+                error,
+                startup=startup,
+                restart_gpu_polish=restart_gpu_polish,
             ),
         )
 
     def _on_separation_loaded(
-        self, *, startup: bool, show_feedback: bool
+        self,
+        *,
+        startup: bool,
+        show_feedback: bool,
+        restart_gpu_polish: bool = False,
     ) -> None:
         self._operation_busy = False
         self._set_view_busy(None)
@@ -1029,6 +1062,19 @@ class AppController:
         ):
             self._start_startup_polish_if_needed()
             return
+        if (
+            restart_gpu_polish
+            and self._polish_server is not None
+            and self.polish_device is PolishDevice.GPU
+        ):
+            self._apply_polish_configuration(
+                self.polish_device,
+                self.polish_model,
+                persist=False,
+                startup=False,
+                force_restart=True,
+            )
+            return
         if startup:
             show_level_feedback = getattr(
                 self._view, "show_public_place_level_feedback", None
@@ -1038,7 +1084,11 @@ class AppController:
         self._reload_pending_hotwords()
 
     def _on_separation_load_error(
-        self, error: Exception, *, startup: bool = False
+        self,
+        error: Exception,
+        *,
+        startup: bool = False,
+        restart_gpu_polish: bool = False,
     ) -> None:
         self._operation_busy = False
         self._set_view_busy(None)
@@ -1060,6 +1110,19 @@ class AppController:
         self._view.show_warning(
             f"强力分离模型加载失败（{error}），仍保持原模式。"
         )
+        if (
+            restart_gpu_polish
+            and self._polish_server is not None
+            and self.polish_device is PolishDevice.GPU
+        ):
+            self._apply_polish_configuration(
+                self.polish_device,
+                self.polish_model,
+                persist=False,
+                startup=False,
+                force_restart=True,
+            )
+            return
         self._reload_pending_hotwords()
 
     def _render_public_place_mode(self) -> None:
