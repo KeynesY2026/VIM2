@@ -10,6 +10,10 @@ from time import monotonic
 from typing import Protocol
 
 from vim2.audio import AudioArtifact, RecordingSealedError
+from vim2.audio_frontend import (
+    ProcessedAudioBuffer,
+    PublicPlaceAudioProcessor,
+)
 from vim2.diagnostics import write_failure_audio, write_failure_case
 from vim2.draft import GpuGenerationLimitError
 from vim2.models import ModelId
@@ -101,6 +105,8 @@ class VoiceSession:
         preview_window_seconds: int | None = None,
         text_postprocessor: TextPostProcessor | None = None,
         draft_dir: Path | None = None,
+        public_place_mode: bool = False,
+        audio_processor: PublicPlaceAudioProcessor | None = None,
     ) -> None:
         self._machine = state_machine
         self._recorder = recorder
@@ -134,10 +140,27 @@ class VoiceSession:
         self._two_pass_cancel = threading.Event()
         self._two_pass_active = False
         self._two_pass_retry_pending = False
+        self._public_place_mode = public_place_mode
+        self._audio_processor = audio_processor
+        self._processed_buffer = ProcessedAudioBuffer()
 
     @property
     def state(self) -> AppState:
         return self._machine.current
+
+    @property
+    def public_place_mode(self) -> bool:
+        return self._public_place_mode
+
+    def set_public_place_mode(self, enabled: bool) -> None:
+        self._public_place_mode = bool(enabled)
+        preview_engine = getattr(self._recognizer, "preview_engine", None)
+        set_mode = getattr(preview_engine, "set_public_place_mode", None)
+        if callable(set_mode):
+            set_mode(self._public_place_mode)
+
+    def _use_public_place_frontend(self) -> bool:
+        return self._public_place_mode and self._audio_processor is not None
 
     @property
     def warnings(self) -> tuple[str, ...]:
@@ -518,22 +541,34 @@ class VoiceSession:
         *,
         allow_tail: bool,
     ) -> str:
+        target_artifact = artifact
+        if self._use_public_place_frontend():
+            assert self._audio_processor is not None
+            self._audio_processor.reset()
+            processed_samples = self._audio_processor.process(artifact.samples)
+            target_artifact = AudioArtifact(
+                processed_samples,
+                artifact.sample_rate,
+                artifact.warnings,
+                start_frame=artifact.start_frame,
+            )
+            allow_tail = False
         if self.uses_live_draft:
-            return self._recognizer.transcribe_final(artifact, model_id).strip()
+            return self._recognizer.transcribe_final(target_artifact, model_id).strip()
         checkpoint = self._stable_prefix.checkpoint
         if allow_tail and checkpoint is not None:
             overlap_frames = (
-                artifact.sample_rate * self._tail_overlap_seconds
+                target_artifact.sample_rate * self._tail_overlap_seconds
             )
             start_frame = max(0, checkpoint.frame_count - overlap_frames)
-            tail_frames = artifact.frame_count - start_frame
-            if tail_frames <= artifact.frame_count * MAX_TAIL_RATIO:
+            tail_frames = target_artifact.frame_count - start_frame
+            if tail_frames <= target_artifact.frame_count * MAX_TAIL_RATIO:
                 merged = self._recognize_tail(
-                    artifact, model_id, checkpoint, start_frame
+                    target_artifact, model_id, checkpoint, start_frame
                 )
                 if merged is not None:
                     return merged
-        return self._recognizer.transcribe(artifact, model_id).strip()
+        return self._recognizer.transcribe(target_artifact, model_id).strip()
 
     def _recognize_tail(
         self,
@@ -660,8 +695,15 @@ class VoiceSession:
         self._pass1_cursor = 0
         self._last_pass1_text = ""
         self._two_pass_session_id = self._segment_store.start_session()
+        self._processed_buffer.reset()
+        if self._use_public_place_frontend():
+            assert self._audio_processor is not None
+            self._audio_processor.reset()
         preview_engine = getattr(self._recognizer, "preview_engine", None)
         if preview_engine is not None:
+            set_mode = getattr(preview_engine, "set_public_place_mode", None)
+            if callable(set_mode):
+                set_mode(self._public_place_mode)
             preview_engine.reset_session()
         self._two_pass_queue = queue.Queue()
         session_id = self._two_pass_session_id
@@ -673,6 +715,35 @@ class VoiceSession:
         )
         self._two_pass_worker.start()
 
+    def _ingest_two_pass_delta(self, delta: AudioArtifact) -> AudioArtifact:
+        if not self._use_public_place_frontend() or delta.frame_count == 0:
+            return delta
+        assert self._audio_processor is not None
+        processed = self._audio_processor.process(delta.samples)
+        self._processed_buffer.append(processed)
+        return AudioArtifact(
+            processed,
+            delta.sample_rate,
+            delta.warnings,
+            start_frame=delta.start_frame,
+        )
+
+    def _read_two_pass_range(self, start_frame: int, end_frame: int) -> AudioArtifact:
+        if self._use_public_place_frontend():
+            return self._processed_buffer.read_range(start_frame, end_frame)
+        return self._recorder.read_range(start_frame, end_frame)
+
+    def _two_pass_buffer_bounds(self) -> tuple[int, int]:
+        if self._use_public_place_frontend():
+            return (
+                self._processed_buffer.base_frame,
+                self._processed_buffer.captured_frames,
+            )
+        return (
+            getattr(self._recorder, "base_frame", 0),
+            getattr(self._recorder, "captured_frames", 0),
+        )
+
     def _step_two_pass_preview(self) -> str:
         end_frame = getattr(self._recorder, "captured_frames", 0)
         if end_frame > self._pass1_cursor and callable(
@@ -680,7 +751,8 @@ class VoiceSession:
         ):
             delta = self._recorder.read_range(self._pass1_cursor, end_frame)
             try:
-                self._consume_two_pass_chunk(delta)
+                effective = self._ingest_two_pass_delta(delta)
+                self._consume_two_pass_chunk(effective)
             finally:
                 self._recorder.discard(delta)
             self._pass1_cursor = end_frame
@@ -766,7 +838,7 @@ class VoiceSession:
             if not self._segment_store.mark_refining(item.key):
                 continue
             try:
-                audio = self._recorder.read_range(item.start_frame, item.end_frame)
+                audio = self._read_two_pass_range(item.start_frame, item.end_frame)
             except (RuntimeError, ValueError) as exc:
                 self._segment_store.mark_failed(item.key, str(exc))
                 continue
@@ -863,8 +935,7 @@ class VoiceSession:
         sample_rate: int,
     ) -> str | None:
         pad_frames = int(sample_rate * 0.5)
-        base_frame = getattr(self._recorder, "base_frame", 0)
-        captured_frames = getattr(self._recorder, "captured_frames", item.end_frame)
+        base_frame, captured_frames = self._two_pass_buffer_bounds()
         prev_end, next_start = self._segment_store.neighbor_bounds(
             item.key.segment_id
         )
@@ -881,7 +952,7 @@ class VoiceSession:
         ):
             return None
         try:
-            expanded = self._recorder.read_range(exp_start, exp_end)
+            expanded = self._read_two_pass_range(exp_start, exp_end)
         except (RuntimeError, ValueError):
             logging.getLogger(__name__).warning(
                 "Unable to read expanded context for segment %d",
@@ -918,7 +989,7 @@ class VoiceSession:
         import numpy as np
 
         try:
-            raw_audio = self._recorder.read_range(item.start_frame, item.end_frame)
+            raw_audio = self._read_two_pass_range(item.start_frame, item.end_frame)
         except (RuntimeError, ValueError):
             return None
         try:
@@ -945,15 +1016,16 @@ class VoiceSession:
 
     def _release_safe_pcm(self) -> None:
         release_before = getattr(self._recorder, "release_before", None)
-        if not callable(release_before):
-            return
         safe_frame = self._segment_store.safe_release_frame(
             pass1_cursor=self._pass1_cursor,
             pre_roll_frames=self._segmenter.pre_roll_frames,
             active_start_frame=self._segmenter.active_start_frame,
         )
         if safe_frame > 0:
-            release_before(safe_frame)
+            if callable(release_before):
+                release_before(safe_frame)
+            if self._use_public_place_frontend():
+                self._processed_buffer.release_before(safe_frame)
 
     def _stop_two_pass(self, *, manage_state: bool) -> str:
         if manage_state and not self._shutting_down:
@@ -964,7 +1036,8 @@ class VoiceSession:
         ):
             tail = self._recorder.read_range(self._pass1_cursor, end_frame)
             try:
-                self._consume_two_pass_chunk(tail)
+                effective_tail = self._ingest_two_pass_delta(tail)
+                self._consume_two_pass_chunk(effective_tail)
             finally:
                 self._recorder.discard(tail)
             self._pass1_cursor = end_frame
@@ -992,7 +1065,7 @@ class VoiceSession:
             # Fallback: never silently drop uncovered non-silent audio (first OR trailing short speech)
             from vim2.two_pass import SegmentSpan
 
-            base = getattr(self._recorder, "base_frame", 0)
+            base, _ = self._two_pass_buffer_bounds()
             last_covered = self._segment_store.last_covered_frame()
             uncovered_start = max(base, last_covered)
             no_segments_yet = last_covered <= base
@@ -1003,14 +1076,16 @@ class VoiceSession:
             )
             if end_frame > uncovered_start:
                 chunk_frames = 16_000 * 18
-                read_range = getattr(self._recorder, "read_range", None)
+                can_probe = self._use_public_place_frontend() or callable(
+                    getattr(self._recorder, "read_range", None)
+                )
                 fallback_spans: list[tuple[int, int]] = []
                 for seg_start in range(uncovered_start, end_frame, chunk_frames):
                     seg_end = min(end_frame, seg_start + chunk_frames)
                     if seg_end <= seg_start:
                         continue
-                    if callable(read_range):
-                        probe = read_range(seg_start, seg_end)
+                    if can_probe:
+                        probe = self._read_two_pass_range(seg_start, seg_end)
                         has_signal = self._has_speech_energy(
                             probe.samples,
                             probe.sample_rate,
@@ -1046,8 +1121,31 @@ class VoiceSession:
         self._warnings = artifact.warnings
         self._two_pass_active = False
 
+        if self._use_public_place_frontend():
+            assert self._audio_processor is not None
+            stats = self._audio_processor.summary()
+            logging.getLogger(__name__).info(
+                "Public-place frontend summary: backend=%s total_frames=%d "
+                "loud_gated_ratio=%.3f raw_rms_p50=%.5f out_rms_p50=%.5f",
+                stats.backend,
+                stats.total_frames,
+                stats.loud_gated_ratio,
+                stats.raw_rms_p50,
+                stats.out_rms_p50,
+            )
+
         if failed or self._segment_store.has_incomplete():
-            self._pending_audio = artifact
+            if self._use_public_place_frontend():
+                processed_snap = self._processed_buffer.snapshot_all()
+                self._pending_audio = AudioArtifact(
+                    processed_snap.samples,
+                    processed_snap.sample_rate,
+                    artifact.warnings,
+                    start_frame=processed_snap.start_frame,
+                )
+            else:
+                self._pending_audio = artifact
+            self._processed_buffer.reset()
             self._two_pass_retry_pending = True
             message = (
                 failed[0].error
@@ -1084,6 +1182,7 @@ class VoiceSession:
             logging.getLogger(__name__).info(
                 "Two-pass finalized: frames=%d chars=%d", end_frame, len(text)
             )
+        self._processed_buffer.reset()
         self._pending_audio = artifact
         result = self._complete(
             text,
@@ -1136,6 +1235,9 @@ class VoiceSession:
             self._two_pass_worker = None
         self._two_pass_queue = None
         self._two_pass_active = False
+        self._processed_buffer.reset()
+        if self._audio_processor is not None:
+            self._audio_processor.reset()
 
     @staticmethod
     def _peak_window_rms(samples, sample_rate: int) -> float:
