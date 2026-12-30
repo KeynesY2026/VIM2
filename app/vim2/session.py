@@ -140,6 +140,7 @@ class VoiceSession:
         self._pass1_speaker_blocked = False
         self._pass1_speaker_reject_streak = 0
         self._pass1_last_speaker_check_frame = 0
+        self._pass1_frozen_prefix = ""
         self._two_pass_queue: queue.Queue[SegmentRecord | None] | None = None
         self._two_pass_worker: threading.Thread | None = None
         self._two_pass_cancel = threading.Event()
@@ -707,6 +708,7 @@ class VoiceSession:
         )
         self._pass1_speaker_reject_streak = 0
         self._pass1_last_speaker_check_frame = 0
+        self._pass1_frozen_prefix = ""
         self._two_pass_session_id = self._segment_store.start_session()
         self._processed_buffer.reset()
         if self._speaker_guard is not None:
@@ -826,6 +828,10 @@ class VoiceSession:
                 and self._pass1_speaker_blocked
                 and preview_engine is not None
             ):
+                if self._last_pass1_text:
+                    self._pass1_frozen_prefix = (
+                        f"{self._pass1_frozen_prefix}{self._last_pass1_text}"
+                    )
                 preview_engine.reset_utterance()
                 self._last_pass1_text = ""
             elif (
@@ -854,7 +860,10 @@ class VoiceSession:
                                 self._last_pass1_text = text
                         finally:
                             self._recorder.discard(back_art)
-            display_text = "" if self._pass1_speaker_blocked else text
+            if self._pass1_speaker_blocked:
+                display_text = self._pass1_frozen_prefix
+            else:
+                display_text = f"{self._pass1_frozen_prefix}{text}"
             self._segment_store.set_active_preview(
                 self._two_pass_session_id, display_text
             )
@@ -867,6 +876,7 @@ class VoiceSession:
             )
             if span is not None:
                 self._last_pass1_text = ""
+                self._pass1_frozen_prefix = ""
                 self._pass1_speaker_blocked = bool(
                     self._public_place_mode
                     and self._speaker_guard is not None
@@ -1233,7 +1243,11 @@ class VoiceSession:
         preview_engine = getattr(self._recognizer, "preview_engine", None)
         flushed_preview = ""
         if preview_engine is not None:
-            flushed_preview = preview_engine.flush()
+            raw_flush = preview_engine.flush()
+            if self._pass1_speaker_blocked:
+                flushed_preview = self._pass1_frozen_prefix
+            else:
+                flushed_preview = f"{self._pass1_frozen_prefix}{raw_flush}"
             if flushed_preview:
                 self._segment_store.set_active_preview(
                     self._two_pass_session_id, flushed_preview
