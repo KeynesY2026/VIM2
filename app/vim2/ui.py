@@ -187,6 +187,7 @@ class VoiceOverlay(QWidget):
         layout.addWidget(self._preview, 1)
 
         self.current_preview = ""
+        self._public_place_mode = False
         self._pulse_phase = 0.0
         self._pulse_timer = QTimer(self)
         self._pulse_timer.setInterval(50)
@@ -212,10 +213,16 @@ class VoiceOverlay(QWidget):
     def status_text(self) -> str:
         return self._status.text()
 
+    def set_public_place_mode(self, enabled: bool) -> None:
+        self._public_place_mode = bool(enabled)
+
+    def _recording_status_text(self) -> str:
+        return "轻声录音" if self._public_place_mode else "正在录音"
+
     def set_recording(self, *, preview: str) -> None:
         self.current_preview = preview
         self._plain_preview = self._tail(preview)
-        self._status.setText("正在录音")
+        self._status.setText(self._recording_status_text())
         self._preview.setTextFormat(Qt.TextFormat.PlainText)
         self._preview.setText(self._plain_preview)
         self._dot.set_color(QColor(230, 60, 60))
@@ -230,7 +237,7 @@ class VoiceOverlay(QWidget):
 
         combined = f"{finalized}{pending}{active}"
         self.current_preview = combined
-        self._status.setText("正在录音")
+        self._status.setText(self._recording_status_text())
         limit = 84
         if len(combined) > limit:
             overflow = len(combined) - limit
@@ -469,6 +476,11 @@ class DesktopView:
         ):
             action.setCheckable(True)
         self.polish_off_action.setChecked(True)
+        self._rendered_public_place_mode = False
+        self.public_place_mode_action = QAction("公共场所模式（轻声优先）")
+        self.public_place_mode_action.setCheckable(True)
+        self.public_place_mode_action.setChecked(False)
+        self.public_place_mode_action.setEnabled(False)
         self.open_hotwords_action = QAction("打开热词文件")
         self.reload_hotwords_action = QAction("重新加载热词")
         self.about_action = QAction("关于")
@@ -480,6 +492,7 @@ class DesktopView:
         self.polish_menu.addAction(self.polish_off_action)
         self.polish_menu.addAction(self.polish_cpu_action)
         self.polish_menu.addAction(self.polish_gpu_action)
+        self.menu.addAction(self.public_place_mode_action)
         self.menu.addSeparator()
         self.menu.addAction(self.open_hotwords_action)
         self.menu.addAction(self.reload_hotwords_action)
@@ -543,6 +556,11 @@ class DesktopView:
         )
         self.polish_gpu_action.triggered.connect(
             lambda: controller.set_polish_device(PolishDevice.GPU)
+        )
+        self.public_place_mode_action.triggered.connect(
+            lambda checked=False: getattr(
+                controller, "set_public_place_mode", lambda _v: None
+            )(bool(checked))
         )
         self.open_hotwords_action.triggered.connect(
             controller.open_hotwords_file
@@ -777,6 +795,42 @@ class DesktopView:
             self.show_warning(f"无法切换麦克风：{exc}")
         self._render_microphones()
 
+    def _tooltip_for_state(self, state: AppState) -> str:
+        base = STATUS_TOOLTIPS[state]
+        if self._rendered_public_place_mode:
+            return f"{base}（公共场所模式）"
+        return base
+
+    def render_public_place_mode(self, enabled: bool) -> None:
+        self._rendered_public_place_mode = bool(enabled)
+        self.public_place_mode_action.setChecked(
+            self._rendered_public_place_mode
+        )
+        self.overlay.set_public_place_mode(self._rendered_public_place_mode)
+        state = self._rendered_state or AppState.STARTING
+        tooltip = self._tooltip_for_state(state)
+        if tooltip != self._rendered_tooltip:
+            self.tray.setToolTip(tooltip)
+            self._rendered_tooltip = tooltip
+
+    def show_public_place_mode_feedback(self, enabled: bool) -> None:
+        self._polish_feedback_timer.stop()
+        self._polish_feedback_pending = True
+        if enabled:
+            self.overlay.set_message(
+                "已开启公共场所模式",
+                "轻声优先 · 屏蔽响亮声",
+                dot_color=QColor(60, 180, 75),
+            )
+        else:
+            self.overlay.set_message(
+                "已关闭公共场所模式",
+                "",
+                dot_color=QColor(60, 180, 75),
+            )
+        self.overlay.show_for_window()
+        self._polish_feedback_timer.start()
+
     def render_state(self, state: AppState, model_id: ModelId) -> None:
         state_changed = state is not self._rendered_state
         model_changed = model_id is not self._rendered_model
@@ -784,7 +838,7 @@ class DesktopView:
         if icon_color != self._rendered_icon_color:
             self.tray.setIcon(TrayIconFactory.create(state))
             self._rendered_icon_color = icon_color
-        tooltip = STATUS_TOOLTIPS[state]
+        tooltip = self._tooltip_for_state(state)
         if tooltip != self._rendered_tooltip:
             self.tray.setToolTip(tooltip)
             self._rendered_tooltip = tooltip
@@ -792,6 +846,9 @@ class DesktopView:
             capabilities = UiCapabilities.for_state(state)
             self.model_menu.setEnabled(capabilities.can_switch_model)
             self.polish_menu.setEnabled(capabilities.can_switch_model)
+            self.public_place_mode_action.setEnabled(
+                capabilities.can_switch_model
+            )
             for action in (
                 self.cpu_model_action,
                 self.gpu_model_action,

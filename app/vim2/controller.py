@@ -164,6 +164,10 @@ class AppController:
         return self._settings.polish_model
 
     @property
+    def public_place_mode(self) -> bool:
+        return self._settings.public_place_mode
+
+    @property
     def last_export_error(self) -> str | None:
         return self._last_export_error
 
@@ -705,6 +709,41 @@ class AppController:
         if render_fn is not None:
             render_fn(self.polish_device, self.polish_model)
 
+    def set_public_place_mode(self, enabled: bool) -> None:
+        target = bool(enabled)
+        if (
+            self._shutting_down
+            or self.state is not AppState.READY
+            or self._operation_busy
+        ):
+            self._render_public_place_mode()
+            return
+        if target is self.public_place_mode:
+            self._render_public_place_mode()
+            return
+        self._settings = replace(self._settings, public_place_mode=target)
+        save_fn = getattr(
+            self._settings_repository, "save_public_place_mode", None
+        )
+        if save_fn is not None:
+            save_fn(target)
+        set_session_mode = getattr(
+            self._session, "set_public_place_mode", None
+        )
+        if callable(set_session_mode):
+            set_session_mode(target)
+        self._render_public_place_mode()
+        show_feedback = getattr(
+            self._view, "show_public_place_mode_feedback", None
+        )
+        if callable(show_feedback):
+            show_feedback(target)
+
+    def _render_public_place_mode(self) -> None:
+        render_fn = getattr(self._view, "render_public_place_mode", None)
+        if render_fn is not None:
+            render_fn(self.public_place_mode)
+
     def begin_shutdown(self) -> None:
         self._shutting_down = True
         self._preview_pending = False
@@ -733,4 +772,5 @@ class AppController:
     def _render(self) -> None:
         self._view.render_state(self.state, self.selected_model)
         self._render_polish()
+        self._render_public_place_mode()
         self._reload_pending_hotwords()

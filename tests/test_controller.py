@@ -1002,3 +1002,33 @@ def test_cross_backend_model_switch_defaults_to_preflight_checker_with_paths(
     assert restart_calls == []
     assert len(view.errors) == 1
     assert "Model is incomplete" in view.errors[0]
+
+
+def test_controller_toggles_public_place_mode_only_when_ready(
+    tmp_path: Path,
+) -> None:
+    controller, _, _, _, view, repository = _controller(tmp_path, ["结果"])
+    saved_flags: list[bool] = []
+    repository.save_public_place_mode = saved_flags.append
+    rendered_flags: list[bool] = []
+    feedback_flags: list[bool] = []
+    view.render_public_place_mode = rendered_flags.append
+    view.show_public_place_mode_feedback = feedback_flags.append
+
+    controller.start()
+    assert controller.public_place_mode is False
+
+    controller.set_public_place_mode(True)
+    assert controller.public_place_mode is True
+    assert controller._session.public_place_mode is True
+    assert saved_flags == [True]
+    assert rendered_flags[-1] is True
+    assert feedback_flags == [True]
+
+    # Switching while recording is blocked
+    controller.toggle_recording()
+    assert controller.state is AppState.RECORDING
+    controller.set_public_place_mode(False)
+    assert controller.public_place_mode is True
+    assert saved_flags == [True]
+

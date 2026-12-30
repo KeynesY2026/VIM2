@@ -21,6 +21,7 @@ from PySide6.QtMultimedia import QMediaDevices
 
 from vim2.application import SingleInstanceGuard
 from vim2.audio import AudioRecorder
+from vim2.audio_frontend import PublicPlaceAudioProcessor
 from vim2.clipboard import NativeWindowsApi, WindowsClipboardPaster
 from vim2.config import Settings, SettingsRepository
 from vim2.controller import AppController
@@ -293,6 +294,9 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         on_polishing=polish_bridge.polishing_started.emit,
         on_polished=polish_bridge.polishing_finished.emit,
     )
+    audio_processor = PublicPlaceAudioProcessor(
+        denoiser_model_path=paths.denoiser_model_path
+    )
     session = VoiceSession(
         machine,
         recorder,
@@ -304,6 +308,8 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             normalize_numbers=settings.normalize_numbers,
             polisher=polisher,
         ),
+        public_place_mode=settings.public_place_mode,
+        audio_processor=audio_processor,
     )
     runner = QtTaskRunner()
     hotword_editor = HotwordEditorProcess(paths.hotwords_file)
@@ -335,6 +341,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
     view.bind_polish_availability(
         lambda: has_llama_cuda_backend(paths)
     )
+    view.render_public_place_mode(settings.public_place_mode)
 
     try:
         hotkey.start()

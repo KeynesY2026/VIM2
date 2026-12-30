@@ -790,3 +790,35 @@ def test_render_state_skips_redundant_icon_and_microphone_menu_rebuilds(
     assert menu_clears == []
     recorder.cancel()
     view.overlay.close()
+
+
+def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
+    _app()
+    view = DesktopView()
+
+    assert view.public_place_mode_action.text() == "公共场所模式（轻声优先）"
+    assert view.public_place_mode_action.isCheckable()
+    assert not view.public_place_mode_action.isChecked()
+
+    view.render_state(AppState.READY, ModelId.CPU)
+    assert view.public_place_mode_action.isEnabled()
+
+    view.render_public_place_mode(True)
+    assert view.public_place_mode_action.isChecked()
+    assert "公共场所模式" in view.tray.toolTip()
+
+    view.overlay.set_recording(preview="测试")
+    assert view.overlay.status_text == "轻声录音"
+    view.overlay.set_two_pass_preview("一", "二", "三")
+    assert view.overlay.status_text == "轻声录音"
+
+    view.render_state(AppState.RECORDING, ModelId.CPU)
+    assert not view.public_place_mode_action.isEnabled()
+    assert "公共场所模式" in view.tray.toolTip()
+
+    view.render_public_place_mode(False)
+    view.overlay.set_recording(preview="测试")
+    assert view.overlay.status_text == "正在录音"
+    assert "公共场所模式" not in view.tray.toolTip()
+    view.overlay.close()
+
