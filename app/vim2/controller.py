@@ -676,6 +676,24 @@ class AppController:
             device, model_id, persist=True, startup=False
         )
 
+    def reload_polish_for_vram(self) -> None:
+        if (
+            self._shutting_down
+            or self.state is not AppState.READY
+            or self._operation_busy
+            or self.polish_device is not PolishDevice.GPU
+            or self._polish_server is None
+        ):
+            self._render_polish()
+            return
+        self._apply_polish_configuration(
+            self.polish_device,
+            self.polish_model,
+            persist=False,
+            startup=False,
+            force_restart=True,
+        )
+
     def _apply_polish_configuration(
         self,
         device: PolishDevice,
@@ -683,6 +701,7 @@ class AppController:
         *,
         persist: bool,
         startup: bool,
+        force_restart: bool = False,
     ) -> None:
         assert self._polish_server is not None
         self._operation_busy = True
@@ -690,8 +709,20 @@ class AppController:
         show_loading = getattr(self._view, "show_polish_loading", None)
         if show_loading is not None:
             show_loading(device, model_id, switching=not startup)
+
+        def _configure() -> None:
+            if force_restart:
+                try:
+                    self._polish_server.configure(
+                        device, model_id, force_restart=True
+                    )
+                    return
+                except TypeError:
+                    pass
+            self._polish_server.configure(device, model_id)
+
         self._runner.submit(
-            lambda: self._polish_server.configure(device, model_id),
+            _configure,
             lambda result: self._on_polish_configured(
                 device, model_id, persist=persist, startup=startup
             ),

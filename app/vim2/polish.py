@@ -508,6 +508,8 @@ class LlamaServerManager:
         self,
         device: PolishDevice,
         model_id: PolishModelId,
+        *,
+        force_restart: bool = False,
     ) -> None:
         with self._lock:
             if device is PolishDevice.OFF:
@@ -517,7 +519,8 @@ class LlamaServerManager:
                 return
 
             if (
-                self.is_running
+                not force_restart
+                and self.is_running
                 and self._device is device
                 and self._model_id is model_id
             ):
