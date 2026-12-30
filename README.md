@@ -91,8 +91,8 @@ python -m vim2 --check
 
 在语音识别定稿后、粘贴到光标前，可开启本地小模型后处理，自动修正同音错别字、口误重复与标点，并在包含多要点或步骤时整理为分段或编号/要点列表的结构化排版；内置防误删（长度下限 75%）、防回答问句（核心字符重合度 ≥ 55% + 对话前缀拦截）与超时回退护栏，异常时静默回退至原始识别结果，绝不丢字。
 
-- **单一模型文件，CPU / GPU 共用**：将 `Qwen3-1.7B-Q4_K_M.gguf`（约 1.06 GB；4GB 显存下自动限制卸载层数以与 `Fun-ASR-Nano 2512` 共存）放入 `.models\llm-polish\`，本地推理程序 `llama-server.exe`（及对应 DLL）放入 `runtime\llama\`（详细下载步骤见 [INSTALLATION.md](INSTALLATION.md) 第 6 节 C；若需要 GPU 加速，需保留 `ggml-cuda.dll` 及 CUDA 运行时 DLL）。
-- **托盘即时切换与统一悬浮反馈**：右键托盘“文字润色”菜单可随时切换运行方式（`关闭` / `CPU` / `GPU`），仅后台重启 `llama-server` 子进程，无需重启 VIM2 或重新加载语音识别模型；加载、切换及每次润色结果均统一通过屏幕正下方悬浮条展示（结果停留 1 秒后淡出，随时按录音热键立即打断）；本地 `127.0.0.1` 请求自动绕过系统代理。
+- **双模型可选，CPU / GPU 共用**：支持将 `Qwen3-1.7B-Q4_K_M.gguf`（约 1.06 GB；4GB 专卡全开推荐，自动控制卸载层数）和可选高画质版 `Qwen3-4B-Instruct-2507-Q4_K_M.gguf`（约 2.33 GB；6GB+ 显卡或 CPU 高质量润色推荐）放入 `.models\llm-polish\`，本地推理程序 `llama-server.exe`（及对应 DLL）放入 `runtime\llama\`（详细下载步骤见 [INSTALLATION.md](INSTALLATION.md) 第 6 节 C；若需要 GPU 加速，需保留 `ggml-cuda.dll` 及 CUDA 运行时 DLL）。
+- **托盘 5 选项即时切换与统一悬浮反馈**：右键托盘“文字润色”菜单提供 5 个互斥选项（`关闭` / `CPU · Qwen3-1.7B` / `GPU · Qwen3-1.7B` / `CPU · Qwen3-4B` / `GPU · Qwen3-4B`），仅后台重启 `llama-server` 子进程，无需重启 VIM2 或重新加载语音识别模型；加载、切换及每次润色结果均统一通过屏幕正下方悬浮条展示（结果停留 1 秒后淡出，随时按录音热键立即打断）；本地 `127.0.0.1` 请求自动绕过系统代理。
 - **热词联动**：自动读取 `config/hotwords.txt` 注入润色提示词，强化人名、产品名和术语拼写。
 - **保守纠错**：仅将 Pass 1 与 Pass 2 的局部识别分歧作为候选用词，不用整段预览替换定稿；校验原有数字及各否定词的出现次数，保留末尾问号。分段合并不因文字相同就删除边界词语。
 
@@ -100,7 +100,7 @@ python -m vim2 --check
 
 在 `config/hotwords.txt` 中每行填写一个人名、产品名或专业术语。通过托盘的“打开热词文件”使用记事本编辑；关闭记事本进程后，VIM2 会自动检测修改时间并刷新热词，也可通过托盘“重新加载热词”手动刷新。GPU 模式使用 `Fun-ASR-Nano-2512` 原生中文热词上下文 Prompt 注入词条；CPU 模式沿用 `sherpa-onnx` 热词配置。
 
-- `config/settings.json`：模型、实时预览设置、数字后处理开关 `normalize_numbers`、公共场所模式档位 `public_place_level`（`off` / `denoise` / `voiceprint` / `separation`）与文字润色配置 `polish_device`（`off` / `cpu` / `gpu`）、`polish_model`（`qwen3-1.7b-q4`）、`polish_timeout_ms`（默认 `10000`，已有配置不自动改写）；`max_recording_seconds` 允许 `0` 或 `1–300`，统一流式模式下默认不限时长。本机调试开关 `debug_mode` 仅保存在 `~/.vim2/settings.local.json`，不写入仓库。
+- `config/settings.json`：模型、实时预览设置、数字后处理开关 `normalize_numbers`、公共场所模式档位 `public_place_level`（`off` / `denoise` / `voiceprint` / `separation`）与文字润色配置 `polish_device`（`off` / `cpu` / `gpu`）、`polish_model`（`qwen3-1.7b-q4` / `qwen3-4b-q4`）、`polish_timeout_ms`（默认 `10000`，已有配置不自动改写）；`max_recording_seconds` 允许 `0` 或 `1–300`，统一流式模式下默认不限时长。本机调试开关 `debug_mode` 仅保存在 `~/.vim2/settings.local.json`，不写入仓库。
 - `config/hotkey.conf`：全局热键，默认是 `RightAlt`。
 - `config/hotwords.txt`：一行一个热词或短语。
 - `config/polish_prompt.txt`：UTF-8 编码的本地文字润色系统提示词模板，支持直接编辑（忽略 `#` 注释行，保存后下次录音自动热生效，无需重启 VIM2）；缺失或空白时使用内置提示词，读取或编码错误会记录警告并回退到内置提示词。
