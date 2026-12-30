@@ -154,6 +154,16 @@ class StreamingPreviewEngine:
             is_endpoint = bool(self._recognizer.is_endpoint(self._stream))
         return PreviewStep(text=text, is_endpoint=is_endpoint, is_speech=is_speech)
 
+    def accept_recognizer_only(self, samples: np.ndarray) -> str:
+        """Feed audio to the streaming recognizer without advancing stateful VAD."""
+        pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if pcm.size == 0 or self._recognizer is None or self._stream is None:
+            return ""
+        self._stream.accept_waveform(self._sample_rate, pcm)
+        while self._recognizer.is_ready(self._stream):
+            self._recognizer.decode_stream(self._stream)
+        return str(self._recognizer.get_result(self._stream)).strip()
+
     def flush(self) -> str:
         if self._vad is not None:
             self._vad.flush()

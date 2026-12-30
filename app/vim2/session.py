@@ -854,8 +854,16 @@ class VoiceSession:
                         back_art = None
                     if back_art is not None and back_art.frame_count > 0:
                         try:
-                            back_step = preview_engine.accept_chunk(back_art.samples)
-                            text = back_step.text
+                            accept_rec = getattr(
+                                preview_engine, "accept_recognizer_only", None
+                            )
+                            if callable(accept_rec):
+                                text = accept_rec(back_art.samples)
+                            else:
+                                back_step = preview_engine.accept_chunk(
+                                    back_art.samples
+                                )
+                                text = back_step.text
                             if text:
                                 self._last_pass1_text = text
                         finally:
@@ -914,9 +922,16 @@ class VoiceSession:
                 getattr(self._speaker_guard, "has_enrolled_profile", False)
             )
             return
-        check_interval = int(sample_rate * 0.5)
-        min_window = int(sample_rate * 0.6)
-        max_window = int(sample_rate * 1.2)
+        # When waiting to unlock Pass-1, probe faster (0.25s) with a shorter 0.8s
+        # window so user speech appears promptly even right after a bystander.
+        if self._pass1_speaker_blocked:
+            check_interval = int(sample_rate * 0.25)
+            min_window = int(sample_rate * 0.55)
+            max_window = int(sample_rate * 0.80)
+        else:
+            check_interval = int(sample_rate * 0.50)
+            min_window = int(sample_rate * 0.60)
+            max_window = int(sample_rate * 1.20)
         if (
             not is_speech
             or end_frame - active_start < min_window
@@ -930,9 +945,14 @@ class VoiceSession:
         except (RuntimeError, ValueError):
             return
         try:
-            check = self._speaker_guard.verify_segment(
-                window.samples, window.sample_rate
-            )
+            try:
+                check = self._speaker_guard.verify_segment(
+                    window.samples, window.sample_rate, update_anchor=False
+                )
+            except TypeError:
+                check = self._speaker_guard.verify_segment(
+                    window.samples, window.sample_rate
+                )
         finally:
             self._recorder.discard(window)
         if check.accepted:
@@ -982,6 +1002,7 @@ class VoiceSession:
                 continue
 
             speaker_note = ""
+            segment_was_masked = False
             if self._public_place_mode and self._speaker_guard is not None:
                 mask_fn = getattr(
                     self._speaker_guard, "mask_non_primary_audio", None
@@ -1010,6 +1031,7 @@ class VoiceSession:
                             self._release_safe_pcm()
                         continue
                     if masked.kept_ratio < 0.999:
+                        segment_was_masked = True
                         audio = AudioArtifact(
                             masked.samples,
                             audio.sample_rate,
@@ -1055,12 +1077,15 @@ class VoiceSession:
             finally:
                 self._recorder.discard(audio)
 
-            # Cross-check Pass 2 completeness against Pass 1 preview; if Pass 2 dropped
-            # more than half of a non-trivial preview, retry once with expanded context
-            # (or silence-padded audio for single-segment collapses).
+            # Cross-check Pass 2 completeness against Pass 1 preview; skip when
+            # speaker masking intentionally removed bystander speech from this segment.
             preview_core = self._core_char_count(item.preview_text)
             refined_core = self._core_char_count(text)
-            if preview_core >= 4 and refined_core < preview_core * 0.5:
+            if (
+                not segment_was_masked
+                and preview_core >= 4
+                and refined_core < preview_core * 0.5
+            ):
                 try:
                     recovered = self._retry_segment_with_expanded_context(
                         item,
@@ -1410,6 +1435,24 @@ class VoiceSession:
                 artifact.sample_rate,
                 start_frame=rec.start_frame,
             )
+            if self._public_place_mode and self._speaker_guard is not None:
+                mask_fn = getattr(
+                    self._speaker_guard, "mask_non_primary_audio", None
+                )
+                if callable(mask_fn):
+                    masked = mask_fn(
+                        segment_audio.samples, segment_audio.sample_rate
+                    )
+                    if not masked.accepted:
+                        rec.status = rec.status.__class__.REFINING
+                        self._segment_store.mark_finalized(rec.key, "")
+                        continue
+                    if masked.kept_ratio < 0.999:
+                        segment_audio = AudioArtifact(
+                            masked.samples,
+                            segment_audio.sample_rate,
+                            start_frame=rec.start_frame,
+                        )
             try:
                 text = transcribe_segment(
                     segment_audio, self._model_id or ModelId.GPU

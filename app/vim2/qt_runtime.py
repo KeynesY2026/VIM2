@@ -4,6 +4,7 @@ import ctypes
 import logging
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -309,10 +310,15 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             speech_rms=speaker_guard.enrolled_profile.mic_speech_rms,
         )
 
+    enrollment_cancel = threading.Event()
+
     def _enroll_speaker_sample() -> object:
+        enrollment_cancel.clear()
         recorder.start()
         try:
-            time.sleep(5.0)
+            if enrollment_cancel.wait(5.0):
+                recorder.cancel()
+                raise TranscriptionCancelled("Speaker enrollment cancelled on shutdown")
             artifact = recorder.stop()
         except Exception:
             try:
@@ -321,6 +327,8 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
                 pass
             raise
         try:
+            if enrollment_cancel.is_set():
+                raise TranscriptionCancelled("Speaker enrollment cancelled on shutdown")
             profile = speaker_guard.enroll(
                 artifact.samples, artifact.sample_rate
             )
@@ -406,6 +414,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         if cleaned_up:
             return
         cleaned_up = True
+        enrollment_cancel.set()
         _cleanup_desktop_runtime(
             hotkey=hotkey,
             hotword_editor=hotword_editor,

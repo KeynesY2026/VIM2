@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -129,6 +130,7 @@ class SpeakerGuard:
         self._enrolled_profile: SpeakerProfile | None = None
         self._enrolled_vec: np.ndarray | None = None
         self._session_anchor: np.ndarray | None = None
+        self._lock = threading.RLock()
 
         self._load_extractor()
         self._load_profile()
@@ -191,97 +193,105 @@ class SpeakerGuard:
             )
 
     def reset_session(self) -> None:
-        self._session_anchor = None
+        with self._lock:
+            self._session_anchor = None
 
     def clear_enrollment(self) -> None:
-        self._enrolled_profile = None
-        self._enrolled_vec = None
-        self._session_anchor = None
-        if self._profile_store is not None:
-            self._profile_store.clear()
+        with self._lock:
+            self._enrolled_profile = None
+            self._enrolled_vec = None
+            self._session_anchor = None
+            if self._profile_store is not None:
+                self._profile_store.clear()
 
     def enroll(
         self, samples: np.ndarray, sample_rate: int = 16_000
     ) -> SpeakerProfile:
-        if self._extractor is None:
-            raise RuntimeError(
-                "声纹模型未加载，请确认 .models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx 存在。"
+        with self._lock:
+            if self._extractor is None:
+                raise RuntimeError(
+                    "声纹模型未加载，请确认 .models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx 存在。"
+                )
+            pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
+            duration = pcm.size / max(1, sample_rate)
+            if duration < MIN_ENROLL_SECONDS:
+                raise ValueError("录音时长太短，请至少说话 1 秒以上再完成声线校准。")
+
+            speech_rms, noise_rms = self.measure_mic_levels(pcm, sample_rate)
+            if speech_rms < 1e-4:
+                raise ValueError("未检测到有效语音，请靠近麦克风说话后重试。")
+
+            vec = self._extract_embedding(pcm, sample_rate)
+            if vec is None:
+                raise RuntimeError("无法提取有效声纹特征，请重新录制 5 秒校准语音。")
+
+            profile = SpeakerProfile(
+                embedding=tuple(float(v) for v in vec.tolist()),
+                mic_speech_rms=speech_rms,
+                mic_noise_rms=noise_rms,
+                enrolled_at=datetime.now(timezone.utc).isoformat(),
             )
-        pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
-        duration = pcm.size / max(1, sample_rate)
-        if duration < MIN_ENROLL_SECONDS:
-            raise ValueError("录音时长太短，请至少说话 1 秒以上再完成声线校准。")
-
-        speech_rms, noise_rms = self.measure_mic_levels(pcm, sample_rate)
-        if speech_rms < 1e-4:
-            raise ValueError("未检测到有效语音，请靠近麦克风说话后重试。")
-
-        vec = self._extract_embedding(pcm, sample_rate)
-        if vec is None:
-            raise RuntimeError("无法提取有效声纹特征，请重新录制 5 秒校准语音。")
-
-        profile = SpeakerProfile(
-            embedding=tuple(float(v) for v in vec.tolist()),
-            mic_speech_rms=speech_rms,
-            mic_noise_rms=noise_rms,
-            enrolled_at=datetime.now(timezone.utc).isoformat(),
-        )
-        self._enrolled_profile = profile
-        self._enrolled_vec = vec
-        if self._profile_store is not None:
-            self._profile_store.save(profile)
-        logger.info(
-            "Speaker profile enrolled: dim=%d speech_rms=%.5f noise_rms=%.5f",
-            vec.size,
-            speech_rms,
-            noise_rms,
-        )
-        return profile
+            self._enrolled_profile = profile
+            self._enrolled_vec = vec
+            if self._profile_store is not None:
+                self._profile_store.save(profile)
+            logger.info(
+                "Speaker profile enrolled: dim=%d speech_rms=%.5f noise_rms=%.5f",
+                vec.size,
+                speech_rms,
+                noise_rms,
+            )
+            return profile
 
     def verify_segment(
-        self, samples: np.ndarray, sample_rate: int = 16_000
+        self,
+        samples: np.ndarray,
+        sample_rate: int = 16_000,
+        *,
+        update_anchor: bool = True,
     ) -> SpeakerCheckResult:
-        if self._extractor is None:
-            return SpeakerCheckResult(True, None, "disabled")
+        with self._lock:
+            if self._extractor is None:
+                return SpeakerCheckResult(True, None, "disabled")
 
-        pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
-        duration = pcm.size / max(1, sample_rate)
-        if duration < MIN_VERIFY_SECONDS:
-            return SpeakerCheckResult(True, None, "too_short")
+            pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
+            duration = pcm.size / max(1, sample_rate)
+            if duration < MIN_VERIFY_SECONDS:
+                return SpeakerCheckResult(True, None, "too_short")
 
-        vec = self._extract_embedding(pcm, sample_rate)
-        if vec is None:
-            return SpeakerCheckResult(True, None, "unextractable")
+            vec = self._extract_embedding(pcm, sample_rate)
+            if vec is None:
+                return SpeakerCheckResult(True, None, "unextractable")
 
-        if self._enrolled_vec is not None:
-            sim = self._cosine_similarity(self._enrolled_vec, vec)
+            if self._enrolled_vec is not None:
+                sim = self._cosine_similarity(self._enrolled_vec, vec)
+                accepted = sim >= self._similarity_threshold
+                return SpeakerCheckResult(
+                    accepted=accepted,
+                    similarity=sim,
+                    source="enrolled_match" if accepted else "enrolled_rejected",
+                )
+
+            # Zero-config session anchor fallback when no profile is enrolled yet.
+            if self._session_anchor is None:
+                if update_anchor and duration >= MIN_ANCHOR_SECONDS:
+                    self._session_anchor = vec
+                    return SpeakerCheckResult(True, 1.0, "session_anchor_set")
+                return SpeakerCheckResult(True, None, "awaiting_anchor")
+
+            sim = self._cosine_similarity(self._session_anchor, vec)
             accepted = sim >= self._similarity_threshold
+            if accepted and update_anchor:
+                # Gently adapt the session anchor toward confirmed primary speech.
+                blended = 0.85 * self._session_anchor + 0.15 * vec
+                norm = float(np.linalg.norm(blended))
+                if norm > 1e-8:
+                    self._session_anchor = (blended / norm).astype(np.float32)
             return SpeakerCheckResult(
                 accepted=accepted,
                 similarity=sim,
-                source="enrolled_match" if accepted else "enrolled_rejected",
+                source="session_match" if accepted else "session_rejected",
             )
-
-        # Zero-config session anchor fallback when no profile is enrolled yet.
-        if self._session_anchor is None:
-            if duration >= MIN_ANCHOR_SECONDS:
-                self._session_anchor = vec
-                return SpeakerCheckResult(True, 1.0, "session_anchor_set")
-            return SpeakerCheckResult(True, None, "awaiting_anchor")
-
-        sim = self._cosine_similarity(self._session_anchor, vec)
-        accepted = sim >= self._similarity_threshold
-        if accepted:
-            # Gently adapt the session anchor toward confirmed primary speech.
-            blended = 0.85 * self._session_anchor + 0.15 * vec
-            norm = float(np.linalg.norm(blended))
-            if norm > 1e-8:
-                self._session_anchor = (blended / norm).astype(np.float32)
-        return SpeakerCheckResult(
-            accepted=accepted,
-            similarity=sim,
-            source="session_match" if accepted else "session_rejected",
-        )
 
     def mask_non_primary_audio(
         self,
@@ -291,14 +301,23 @@ class SpeakerGuard:
         window_seconds: float = 1.0,
         hop_seconds: float = 0.4,
     ) -> SpeakerMaskResult:
-        """Mask out non-primary-speaker windows inside a longer mixed segment.
+        """Mask out non-primary-speaker windows inside a longer mixed segment."""
+        with self._lock:
+            return self._mask_non_primary_audio_locked(
+                samples,
+                sample_rate,
+                window_seconds=window_seconds,
+                hop_seconds=hop_seconds,
+            )
 
-        When a bystander speaks continuously right before or after the primary
-        speaker without a VAD pause, whole-segment verification can be pulled
-        above threshold by the primary speaker's portion. Scoring overlapping
-        sub-windows and zeroing rejected regions removes bystander speech even
-        inside merged multi-second segments.
-        """
+    def _mask_non_primary_audio_locked(
+        self,
+        samples: np.ndarray,
+        sample_rate: int = 16_000,
+        *,
+        window_seconds: float = 1.0,
+        hop_seconds: float = 0.4,
+    ) -> SpeakerMaskResult:
         pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
         if self._extractor is None or pcm.size == 0:
             return SpeakerMaskResult(pcm, True, 1.0, None, "disabled")
