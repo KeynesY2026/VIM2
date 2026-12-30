@@ -358,12 +358,14 @@ class SpeakerGuard:
             starts.append(last_start)
 
         win_sims: list[float | None] = []
+        win_rms: list[float] = []
         win_bounds: list[tuple[int, int]] = []
         for start in starts:
             end = min(pcm.size, start + win_frames)
             win_bounds.append((start, end))
             seg = pcm[start:end]
             rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2)))
+            win_rms.append(rms)
             if rms < 1e-4:
                 win_sims.append(None)
                 continue
@@ -378,9 +380,7 @@ class SpeakerGuard:
             return SpeakerMaskResult(pcm, True, 1.0, None, "unextractable")
 
         # Dual-threshold hysteresis: high-confidence seed windows (>= seed_th)
-        # confirm primary speech, then grow contiguously into adjacent windows
-        # (>= extend_th) to preserve onset syllables and mild background overlap
-        # without ever admitting standalone bystander passages.
+        # confirm primary speech, then grow by 1 adjacent step (>= extend_th).
         seed_th = self._similarity_threshold
         extend_th = max(0.22, seed_th - 0.04)
         win_keep = [
@@ -394,16 +394,23 @@ class SpeakerGuard:
                 max(all_sims),
                 f"{source_prefix}_rejected",
             )
-        # Bounded 1-step neighbor hysteresis: expand only 1 window adjacent to a
-        # confirmed seed (>= seed_th) when similarity >= extend_th, preserving
-        # onset/overlap edges without ever chaining into bystander passages.
+        # Preserve low-energy pause/transition windows between confirmed primary
+        # windows so natural pauses in a single-speaker utterance are never
+        # misclassified as bystander speech and spliced mid-word.
+        primary_rms = [r for r, k in zip(win_rms, win_keep) if k]
+        quiet_pause_ceiling = (
+            float(np.median(primary_rms)) * 0.45 if primary_rms else 0.0
+        )
         seeds = list(win_keep)
         for idx in range(len(win_keep)):
-            if seeds[idx] or win_sims[idx] is None or win_sims[idx] < extend_th:
+            if seeds[idx] or win_sims[idx] is None:
                 continue
             left_seed = idx > 0 and seeds[idx - 1]
             right_seed = idx + 1 < len(seeds) and seeds[idx + 1]
-            if left_seed or right_seed:
+            if (left_seed or right_seed) and (
+                win_sims[idx] >= extend_th
+                or win_rms[idx] <= quiet_pause_ceiling
+            ):
                 win_keep[idx] = True
 
         keep_votes = np.zeros(pcm.size, dtype=np.float32)

@@ -524,6 +524,7 @@ class DesktopView:
         self.menu.addAction(self.about_action)
         self.menu.addAction(self.exit_action)
         self.tray.setContextMenu(self.menu)
+        self.menu.aboutToShow.connect(self._sync_interactive_controls)
         self.tray.setIcon(TrayIconFactory.create(AppState.STARTING))
         self.tray.setToolTip(STATUS_TOOLTIPS[AppState.STARTING])
         self._rendered_state: AppState | None = None
@@ -949,11 +950,13 @@ class DesktopView:
     ) -> None:
         self._rendered_speaker_enrolled = bool(enrolled)
         self._rendered_speaker_available = bool(available)
-        can_operate = (
-            self._rendered_state is AppState.READY
-            and self._busy_label is None
-            and self._rendered_public_place_mode
+        ready_and_idle = (
+            self._rendered_state is AppState.READY and self._busy_label is None
         )
+        can_enroll = (
+            ready_and_idle and available and self._rendered_public_place_mode
+        )
+        can_clear = ready_and_idle and enrolled
         if not available and not enrolled:
             self.speaker_menu.setTitle("声线校准：不可用")
             self.enroll_speaker_action.setText("缺少声纹模型")
@@ -963,9 +966,10 @@ class DesktopView:
         else:
             self.speaker_menu.setTitle("声线校准：未校准")
             self.enroll_speaker_action.setText("校准声线")
-        self.speaker_menu.setEnabled(can_operate and (available or enrolled))
-        self.enroll_speaker_action.setEnabled(can_operate and available)
-        self.clear_speaker_action.setEnabled(can_operate and enrolled)
+        self.speaker_menu.setEnabled(can_enroll or can_clear)
+        self.speaker_menu.menuAction().setEnabled(can_enroll or can_clear)
+        self.enroll_speaker_action.setEnabled(can_enroll)
+        self.clear_speaker_action.setEnabled(can_clear)
 
     def show_speaker_enrollment_progress(self) -> None:
         self._polish_feedback_timer.stop()
