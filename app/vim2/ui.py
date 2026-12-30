@@ -231,10 +231,39 @@ class VoiceOverlay(QWidget):
     def _recording_status_text(self) -> str:
         return self._RECORDING_STATUS_LABELS[self._public_place_level]
 
+    def _available_preview_px(self) -> int:
+        metrics = self._status.fontMetrics()
+        status_w = metrics.horizontalAdvance(self._status.text())
+        # 10 (left) + 10 (dot) + 8 + status + 8 + 12 (right) + 8 (safety pad)
+        return max(120, self._MAXIMUM_WIDTH - status_w - 56)
+
+    def _fit_tail_start(self, text: str) -> int:
+        """Return the smallest start index so `… + text[start:]` fits within available px."""
+        if not text:
+            return 0
+        metrics = self._preview.fontMetrics()
+        max_px = self._available_preview_px()
+        if metrics.horizontalAdvance(text) <= max_px:
+            return 0
+        ellipsis_w = metrics.horizontalAdvance("…")
+        budget = max(40, max_px - ellipsis_w)
+        # Binary-search the earliest suffix start that fits inside `budget`.
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if metrics.horizontalAdvance(text[mid:]) <= budget:
+                hi = mid
+            else:
+                lo = mid + 1
+        return min(lo, len(text))
+
     def set_recording(self, *, preview: str) -> None:
         self.current_preview = preview
-        self._plain_preview = self._tail(preview)
         self._status.setText(self._recording_status_text())
+        overflow = self._fit_tail_start(preview)
+        self._plain_preview = (
+            f"…{preview[overflow:]}" if overflow > 0 else preview
+        )
         self._preview.setTextFormat(Qt.TextFormat.PlainText)
         self._preview.setText(self._plain_preview)
         self._dot.set_color(QColor(230, 60, 60))
@@ -250,9 +279,8 @@ class VoiceOverlay(QWidget):
         combined = f"{finalized}{pending}{active}"
         self.current_preview = combined
         self._status.setText(self._recording_status_text())
-        limit = 84
-        if len(combined) > limit:
-            overflow = len(combined) - limit
+        overflow = self._fit_tail_start(combined)
+        if overflow > 0:
             prefix = "…"
             if overflow < len(finalized):
                 f_disp = finalized[overflow:]

@@ -866,5 +866,18 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
     view.set_busy(None)
     assert view.tray.toolTip() == "VIM2 · 已就绪 · 公共场所模式（强力分离）"
     assert view.public_place_menu.isEnabled()
+
+    # Long CJK preview must trim from the left to pixel width so latest tail is always visible
+    long_final = "这是一段非常非常长的测试文字用来验证弹出窗口达到最大宽度以后"
+    long_active = "最新正在说出的末尾内容必须始终可见"
+    view.overlay.set_two_pass_preview(long_final, "", long_active)
+    assert view.overlay._plain_preview.startswith("…")
+    assert view.overlay._plain_preview.endswith("必须始终可见")
+    assert (
+        view.overlay._preview.fontMetrics().horizontalAdvance(
+            view.overlay._plain_preview
+        )
+        <= view.overlay._available_preview_px()
+    )
     view.overlay.close()
 
