@@ -224,6 +224,8 @@ class AppController:
                 persist=False,
                 startup=True,
             )
+        elif self.public_place_level is PublicPlaceLevel.SEPARATION:
+            self._preload_separation_async(startup=True)
 
     def _on_startup_error(self, error: Exception) -> None:
         self._operation_busy = False
@@ -706,7 +708,6 @@ class AppController:
         persist: bool,
         startup: bool,
     ) -> None:
-        del startup
         self._operation_busy = False
         self._set_view_busy(None)
         if self._shutting_down or self.state is AppState.EXITING:
@@ -722,6 +723,9 @@ class AppController:
         show_ready = getattr(self._view, "show_polish_ready", None)
         if show_ready is not None:
             show_ready(device, model_id)
+        if startup and self.public_place_level is PublicPlaceLevel.SEPARATION:
+            self._preload_separation_async(startup=True)
+            return
         self._reload_pending_hotwords()
 
     def _on_polish_configure_error(
@@ -826,6 +830,14 @@ class AppController:
         set_session_level = getattr(
             self._session, "set_public_place_level", None
         )
+        if level is PublicPlaceLevel.SEPARATION and callable(set_session_level):
+            # Preload MossFormer2 CUDA session asynchronously so switching never
+            # blocks the UI thread and the first recording has zero load delay.
+            self._render_public_place_mode()
+            self._preload_separation_async(
+                startup=False, show_feedback=show_feedback
+            )
+            return
         if callable(set_session_level):
             set_session_level(level)
         else:
@@ -847,6 +859,74 @@ class AppController:
                 )
                 if callable(show_feedback_fn):
                     show_feedback_fn(enabled)
+
+    def _preload_separation_async(
+        self, *, startup: bool, show_feedback: bool = True
+    ) -> None:
+        set_session_level = getattr(
+            self._session, "set_public_place_level", None
+        )
+        if not callable(set_session_level):
+            return
+        preparer = getattr(self._session, "_segment_preparer", None)
+        separator = getattr(preparer, "_separator", None) if preparer is not None else None
+        if separator is None or not getattr(separator, "is_available", False):
+            set_session_level(PublicPlaceLevel.SEPARATION)
+            if show_feedback and not startup:
+                show_level_feedback = getattr(
+                    self._view, "show_public_place_level_feedback", None
+                )
+                if callable(show_level_feedback):
+                    show_level_feedback(PublicPlaceLevel.SEPARATION)
+            return
+        if getattr(separator, "is_loaded", False):
+            set_session_level(PublicPlaceLevel.SEPARATION)
+            if show_feedback and not startup:
+                show_level_feedback = getattr(
+                    self._view, "show_public_place_level_feedback", None
+                )
+                if callable(show_level_feedback):
+                    show_level_feedback(PublicPlaceLevel.SEPARATION)
+            return
+
+        self._operation_busy = True
+        self._set_view_busy("正在加载强力分离模型")
+        show_loading = getattr(self._view, "show_separation_loading", None)
+        if callable(show_loading):
+            show_loading()
+        self._runner.submit(
+            lambda: set_session_level(PublicPlaceLevel.SEPARATION),
+            lambda _res: self._on_separation_loaded(
+                startup=startup, show_feedback=show_feedback
+            ),
+            self._on_separation_load_error,
+        )
+
+    def _on_separation_loaded(
+        self, *, startup: bool, show_feedback: bool
+    ) -> None:
+        self._operation_busy = False
+        self._set_view_busy(None)
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
+        self._render_public_place_mode()
+        if show_feedback or startup:
+            show_level_feedback = getattr(
+                self._view, "show_public_place_level_feedback", None
+            )
+            if callable(show_level_feedback):
+                show_level_feedback(PublicPlaceLevel.SEPARATION)
+        self._reload_pending_hotwords()
+
+    def _on_separation_load_error(self, error: Exception) -> None:
+        self._operation_busy = False
+        self._set_view_busy(None)
+        if self._shutting_down or self.state is AppState.EXITING:
+            return
+        self._render_public_place_mode()
+        self._view.hide_overlay()
+        self._view.show_warning(f"强力分离模型加载失败，已自动降级：{error}")
+        self._reload_pending_hotwords()
 
     def _render_public_place_mode(self) -> None:
         render_level = getattr(

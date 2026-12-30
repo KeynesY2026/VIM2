@@ -182,7 +182,7 @@ class VoiceSession:
                 else None
             )
         )
-        self._sync_public_place_level_components()
+        self._sync_public_place_level_components(eager_separator=False)
         self._debug_mode = debug_mode
         self._debug_recordings_dir = debug_recordings_dir
         self._processed_buffer = ProcessedAudioBuffer()
@@ -220,7 +220,9 @@ class VoiceSession:
         if callable(set_mode):
             set_mode(self._public_place_mode)
 
-    def _sync_public_place_level_components(self) -> None:
+    def _sync_public_place_level_components(
+        self, *, eager_separator: bool = True
+    ) -> None:
         level = self._public_place_level
         # 1. Denoiser (GTCRN): active in DENOISE / VOICEPRINT / SEPARATION; unloaded in OFF
         if self._audio_processor is not None:
@@ -242,8 +244,12 @@ class VoiceSession:
                 set_sep(level is PublicPlaceLevel.SEPARATION)
             if level in (PublicPlaceLevel.OFF, PublicPlaceLevel.DENOISE):
                 self._segment_preparer.unload()
-            else:
+            elif eager_separator:
                 self._segment_preparer.ensure_loaded()
+            else:
+                sg = getattr(self._segment_preparer, "speaker_guard", None)
+                if sg is not None:
+                    sg.ensure_loaded()
         elif self._speaker_guard is not None:
             if level in (PublicPlaceLevel.OFF, PublicPlaceLevel.DENOISE):
                 unload_sg = getattr(self._speaker_guard, "unload", None)

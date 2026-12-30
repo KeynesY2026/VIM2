@@ -1105,6 +1105,15 @@ class DesktopView:
             PublicPlaceLevel.VOICEPRINT if enabled else PublicPlaceLevel.OFF
         )
 
+    def show_separation_loading(self) -> None:
+        self._polish_feedback_timer.stop()
+        self._polish_feedback_pending = True
+        self.overlay.set_message(
+            "正在加载强力分离模型",
+            "GPU · MossFormer2",
+        )
+        self.overlay.show_for_window()
+
     def show_public_place_level_feedback(self, level: PublicPlaceLevel) -> None:
         self._polish_feedback_timer.stop()
         self._polish_feedback_pending = True
