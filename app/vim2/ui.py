@@ -508,9 +508,9 @@ class DesktopView:
             action.setEnabled(False)
             self._public_place_action_group.addAction(action)
         self.public_place_off_action.setChecked(True)
-        self.enroll_speaker_action = QAction("校准声线", self.public_place_menu)
+        self.enroll_speaker_action = QAction("校准声纹（5秒）", self.public_place_menu)
         self.enroll_speaker_action.setEnabled(False)
-        self.clear_speaker_action = QAction("清除声线", self.public_place_menu)
+        self.clear_speaker_action = QAction("清除声纹", self.public_place_menu)
         self.clear_speaker_action.setEnabled(False)
         self.public_place_menu.addAction(self.public_place_off_action)
         self.public_place_menu.addAction(self.public_place_denoise_action)
@@ -1057,11 +1057,11 @@ class DesktopView:
         can_enroll = ready_and_idle and available
         can_clear = ready_and_idle and enrolled
         if not available:
-            self.enroll_speaker_action.setText("校准声线（缺少声纹模型）")
+            self.enroll_speaker_action.setText("校准声纹（缺少声纹模型）")
         elif enrolled:
-            self.enroll_speaker_action.setText("重新校准声线（已校准）")
+            self.enroll_speaker_action.setText("重新校准声纹（已校准）")
         else:
-            self.enroll_speaker_action.setText("校准声线（5秒）")
+            self.enroll_speaker_action.setText("校准声纹（5秒）")
         self.enroll_speaker_action.setEnabled(can_enroll)
         self.clear_speaker_action.setEnabled(can_clear)
         self.public_place_voiceprint_action.setEnabled(
@@ -1092,8 +1092,8 @@ class DesktopView:
             )
         else:
             self.overlay.set_message(
-                "已清除本人声线",
-                "",
+                "已清除声纹",
+                "公共场所模式已退回关闭",
                 dot_color=QColor(60, 180, 75),
             )
         self.overlay.show_for_window()

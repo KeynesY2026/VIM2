@@ -938,6 +938,35 @@ class AppController:
         ):
             return
         self._clear_speaker()
+        if self.public_place_level is not PublicPlaceLevel.OFF:
+            self._settings = replace(
+                self._settings,
+                public_place_mode=False,
+                public_place_level=PublicPlaceLevel.OFF,
+            )
+            save_level = getattr(
+                self._settings_repository, "save_public_place_level", None
+            )
+            if callable(save_level):
+                save_level(PublicPlaceLevel.OFF)
+            else:
+                save_fn = getattr(
+                    self._settings_repository, "save_public_place_mode", None
+                )
+                if callable(save_fn):
+                    save_fn(False)
+            set_session_level = getattr(
+                self._session, "set_public_place_level", None
+            )
+            if callable(set_session_level):
+                set_session_level(PublicPlaceLevel.OFF)
+            else:
+                set_session_mode = getattr(
+                    self._session, "set_public_place_mode", None
+                )
+                if callable(set_session_mode):
+                    set_session_mode(False)
+        self._render_public_place_mode()
         self._render_speaker_enrollment()
         show_result = getattr(
             self._view, "show_speaker_enrollment_result", None

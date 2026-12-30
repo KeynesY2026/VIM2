@@ -834,12 +834,13 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
     )
     assert view.public_place_separation_action.isEnabled()
     assert view.public_place_separation_action.isChecked()
-    assert view.enroll_speaker_action.text() == "校准声线（5秒）"
+    assert view.enroll_speaker_action.text() == "校准声纹（5秒）"
     assert view.enroll_speaker_action.isEnabled()
     assert not view.clear_speaker_action.isEnabled()
 
     view.render_speaker_enrollment(enrolled=True, available=True)
-    assert view.enroll_speaker_action.text() == "重新校准声线（已校准）"
+    assert view.enroll_speaker_action.text() == "重新校准声纹（已校准）"
+    assert view.clear_speaker_action.text() == "清除声纹"
     assert view.clear_speaker_action.isEnabled()
 
     # Busy state while READY disables config actions and updates tooltip
