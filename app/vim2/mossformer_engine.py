@@ -41,29 +41,63 @@ class MossFormerGpuSeparator:
         self._session: Any | None = None
         self._input_name: str = "mix"
         self._single_stacked_output: bool = True
-        self._permanently_unavailable: bool = False
+        self._load_failed: bool = False
+        self._last_error: str | None = None
+        self._missing_ort_gpu: bool = False
         self._lock = threading.Lock()
 
     @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        if self._model_path is None or not self._model_path.is_file():
+            return "缺少模型"
+        if self._missing_ort_gpu:
+            return "缺少 onnxruntime-gpu"
+        if self._session is None:
+            try:
+                ort = self._ort
+                if ort is None:
+                    import onnxruntime as ort
+
+                    self._ort = ort
+                if "CUDAExecutionProvider" not in ort.get_available_providers():
+                    self._missing_ort_gpu = True
+                    return "缺少 onnxruntime-gpu"
+            except ImportError:
+                self._missing_ort_gpu = True
+                return "缺少 onnxruntime-gpu"
+            except Exception:
+                return "CUDA 加载失败"
+        if self._load_failed:
+            return "CUDA 加载失败"
+        return None
+
+    @property
     def is_available(self) -> bool:
-        if self._permanently_unavailable:
-            return False
-        return self._model_path is not None and self._model_path.is_file()
+        return self.unavailable_reason is None
 
     @property
     def is_loaded(self) -> bool:
         return self._session is not None
 
-    def ensure_loaded(self) -> bool:
+    def ensure_loaded(self, *, retry: bool = False) -> bool:
         with self._lock:
+            if retry:
+                self._load_failed = False
+                self._missing_ort_gpu = False
+                self._last_error = None
             return self._ensure_loaded_locked()
 
     def _ensure_loaded_locked(self) -> bool:
         if self._session is not None:
             return True
-        if self._permanently_unavailable:
+        if self._load_failed or self._missing_ort_gpu:
             return False
         if self._model_path is None or not self._model_path.is_file():
+            self._last_error = "缺少强力分离模型文件 mossformer2_ss_16k.onnx"
             return False
 
         try:
@@ -82,12 +116,16 @@ class MossFormerGpuSeparator:
 
             available = ort.get_available_providers()
             if "CUDAExecutionProvider" not in available:
+                self._last_error = (
+                    "未检测到 onnxruntime-gpu 的 CUDAExecutionProvider"
+                    "（请安装 onnxruntime-gpu==1.26.0）"
+                )
                 logger.info(
                     "CUDAExecutionProvider unavailable for MossFormer2 (%s); "
                     "disabling GPU speech separation",
                     available,
                 )
-                self._permanently_unavailable = True
+                self._missing_ort_gpu = True
                 return False
 
             if hasattr(ort, "preload_dlls"):
@@ -104,15 +142,17 @@ class MossFormerGpuSeparator:
                 providers=["CUDAExecutionProvider"],
             )
             if "CUDAExecutionProvider" not in sess.get_providers():
+                self._last_error = "MossFormer2 未能挂载到 CUDAExecutionProvider"
                 logger.warning(
                     "MossFormer2 did not attach to CUDAExecutionProvider; disabling"
                 )
-                self._permanently_unavailable = True
+                self._load_failed = True
                 return False
 
             self._input_name = sess.get_inputs()[0].name
             self._single_stacked_output = len(sess.get_outputs()) == 1
             self._session = sess
+            self._last_error = None
             logger.info(
                 "MossFormer2 GPU separator loaded on CUDA from %s (input=%s stacked=%s)",
                 self._model_path,
@@ -120,7 +160,13 @@ class MossFormerGpuSeparator:
                 self._single_stacked_output,
             )
             return True
+        except ImportError:
+            self._last_error = "缺少 onnxruntime-gpu==1.26.0 依赖"
+            self._missing_ort_gpu = True
+            self._session = None
+            return False
         except Exception as exc:
+            self._last_error = str(exc)
             logger.warning(
                 "Failed to load MossFormer2 GPU separator from %s; "
                 "falling back to lightweight speaker guard: %s",
@@ -128,11 +174,13 @@ class MossFormerGpuSeparator:
                 exc,
             )
             self._session = None
-            self._permanently_unavailable = True
+            self._load_failed = True
             return False
 
     def unload(self) -> None:
         with self._lock:
+            self._load_failed = False
+            self._last_error = None
             if self._session is None:
                 return
             self._session = None

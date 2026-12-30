@@ -84,7 +84,14 @@ def run(argv: Sequence[str] | None = None) -> int:
         )
         return 1
 
+    warnings = getattr(result, "warnings", ())
+    if warnings:
+        for warning in warnings:
+            logger.warning("Preflight optional warning: %s", warning)
     if args.check:
+        if warnings:
+            for warning in warnings:
+                print(f"Warning: {warning}")
         print("VIM2 preflight check passed.")
         return 0
 

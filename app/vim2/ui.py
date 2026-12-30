@@ -536,6 +536,7 @@ class DesktopView:
         self._rendered_public_place_level = PublicPlaceLevel.OFF
         self._rendered_public_place_mode = False
         self._rendered_separation_available = False
+        self._rendered_separation_reason: str | None = "仅 GPU 可用"
         self._rendered_debug_mode = False
         self._rendered_speaker_enrolled = False
         self._rendered_speaker_available = False
@@ -1088,10 +1089,14 @@ class DesktopView:
         self.public_place_voiceprint_action.setEnabled(
             can_configure and self._rendered_speaker_available
         )
+        can_try_separation = (
+            self._rendered_separation_available
+            or self._rendered_separation_reason == "CUDA 加载失败"
+        )
         self.public_place_separation_action.setEnabled(
             can_configure
             and self._rendered_speaker_available
-            and self._rendered_separation_available
+            and can_try_separation
         )
         self.debug_mode_action.setEnabled(can_configure)
         self.reload_hotwords_action.setEnabled(can_configure)
@@ -1103,16 +1108,31 @@ class DesktopView:
             available=self._rendered_speaker_available,
         )
 
+    def _separation_action_label(self) -> str:
+        if not self._rendered_separation_available:
+            reason = self._rendered_separation_reason or "仅 GPU 可用"
+            if reason == "CUDA 加载失败":
+                return "强力分离（加载失败，点击重试）"
+            return f"强力分离（{reason}）"
+        if self._rendered_speaker_enrolled:
+            return "强力分离（GPU）"
+        return "强力分离（GPU，需先校准）"
+
     def render_public_place_level(
         self,
         level: PublicPlaceLevel,
         *,
         separation_available: bool | None = None,
+        separation_reason: str | None = None,
     ) -> None:
         self._rendered_public_place_level = level
         self._rendered_public_place_mode = level is not PublicPlaceLevel.OFF
         if separation_available is not None:
             self._rendered_separation_available = bool(separation_available)
+        if separation_reason is not None or separation_available is True:
+            self._rendered_separation_reason = (
+                None if self._rendered_separation_available else separation_reason
+            )
         label = self._PUBLIC_PLACE_LABELS[level]
         self.public_place_menu.setTitle(f"公共场所模式：{label}")
         self.public_place_off_action.setChecked(level is PublicPlaceLevel.OFF)
@@ -1130,12 +1150,9 @@ class DesktopView:
             if self._rendered_speaker_enrolled
             else "声纹过滤（需先校准）"
         )
-        if not self._rendered_separation_available:
-            self.public_place_separation_action.setText("强力分离（仅 GPU 可用）")
-        elif self._rendered_speaker_enrolled:
-            self.public_place_separation_action.setText("强力分离（GPU）")
-        else:
-            self.public_place_separation_action.setText("强力分离（GPU，需先校准）")
+        self.public_place_separation_action.setText(
+            self._separation_action_label()
+        )
         self.overlay.set_public_place_level(level)
         self._sync_interactive_controls()
         state = self._rendered_state or AppState.STARTING
@@ -1244,17 +1261,18 @@ class DesktopView:
         self.public_place_voiceprint_action.setText(
             "声纹过滤" if enrolled else "声纹过滤（需先校准）"
         )
-        if not self._rendered_separation_available:
-            self.public_place_separation_action.setText("强力分离（仅 GPU 可用）")
-        elif enrolled:
-            self.public_place_separation_action.setText("强力分离（GPU）")
-        else:
-            self.public_place_separation_action.setText("强力分离（GPU，需先校准）")
+        self.public_place_separation_action.setText(
+            self._separation_action_label()
+        )
         self.public_place_voiceprint_action.setEnabled(
             ready_and_idle and available
         )
+        can_try_separation = (
+            self._rendered_separation_available
+            or self._rendered_separation_reason == "CUDA 加载失败"
+        )
         self.public_place_separation_action.setEnabled(
-            ready_and_idle and available and self._rendered_separation_available
+            ready_and_idle and available and can_try_separation
         )
 
     def show_speaker_enrollment_progress(self) -> None:

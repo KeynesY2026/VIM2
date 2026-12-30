@@ -58,8 +58,12 @@ def test_mossformer_refuses_cpu_only_ort_provider(tmp_path: Path) -> None:
         get_available_providers=lambda: ["CPUExecutionProvider"],
     )
     sep = MossFormerGpuSeparator(model_file, ort_module=fake_ort)
+    assert sep.unavailable_reason == "缺少 onnxruntime-gpu"
     assert sep.separate(np.ones(16_000, dtype=np.float32), 16_000) is None
     assert not sep.is_available
+
+    missing_sep = MossFormerGpuSeparator(tmp_path / "missing.onnx", ort_module=fake_ort)
+    assert missing_sep.unavailable_reason == "缺少模型"
 
 
 def test_segment_preparer_picks_matching_separated_track_and_marks_modified(

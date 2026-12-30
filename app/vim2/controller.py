@@ -116,6 +116,7 @@ class AppController:
         speaker_status_provider: Callable[[], tuple[bool, bool]] | None = None,
         clear_debug_recordings: Callable[[], object] | None = None,
         separation_available_provider: Callable[[], bool] | None = None,
+        separation_reason_provider: Callable[[], str | None] | None = None,
         cancel_speaker_enrollment: Callable[[], None] | None = None,
     ) -> None:
         self._machine = machine
@@ -134,6 +135,7 @@ class AppController:
         self._speaker_status_provider = speaker_status_provider
         self._clear_debug_recordings = clear_debug_recordings
         self._separation_available_provider = separation_available_provider
+        self._separation_reason_provider = separation_reason_provider
         self._cancel_speaker_enrollment = cancel_speaker_enrollment
         self._pending_public_place_level: PublicPlaceLevel | None = None
         self._enrolling_speaker = False
@@ -854,8 +856,16 @@ class AppController:
             self._separation_available_provider is not None
             and not self._separation_available_provider()
         ):
-            self._render_public_place_mode()
-            return
+            reason = (
+                self._separation_reason_provider()
+                if self._separation_reason_provider is not None
+                else None
+            )
+            # Allow explicit user retry after a transient CUDA load failure;
+            # block structural missing requirements (CPU mode / missing model / missing ORT-GPU).
+            if reason != "CUDA 加载失败":
+                self._render_public_place_mode()
+                return
         if level in (PublicPlaceLevel.VOICEPRINT, PublicPlaceLevel.SEPARATION):
             if self._speaker_status_provider is not None:
                 enrolled, available = self._speaker_status_provider()
@@ -878,34 +888,57 @@ class AppController:
     def _commit_public_place_level(
         self, level: PublicPlaceLevel, *, show_feedback: bool
     ) -> None:
+        set_session_level = getattr(
+            self._session, "set_public_place_level", None
+        )
+        if level is PublicPlaceLevel.SEPARATION and callable(set_session_level):
+            # Do NOT persist or flip settings to SEPARATION until MossFormer2
+            # actually loads on CUDA; keep previous tier if loading fails.
+            preparer = getattr(self._session, "_segment_preparer", None)
+            separator = (
+                getattr(preparer, "_separator", None)
+                if preparer is not None
+                else None
+            )
+            if separator is not None and not getattr(separator, "is_loaded", False):
+                self._render_public_place_mode()
+                self._preload_separation_async(
+                    startup=False, show_feedback=show_feedback
+                )
+                return
+
+        self._apply_committed_public_place_level(
+            level, persist=True, show_feedback=show_feedback
+        )
+
+    def _apply_committed_public_place_level(
+        self,
+        level: PublicPlaceLevel,
+        *,
+        persist: bool,
+        show_feedback: bool,
+    ) -> None:
         enabled = level is not PublicPlaceLevel.OFF
         self._settings = replace(
             self._settings,
             public_place_mode=enabled,
             public_place_level=level,
         )
-        save_level = getattr(
-            self._settings_repository, "save_public_place_level", None
-        )
-        if callable(save_level):
-            save_level(level)
-        else:
-            save_fn = getattr(
-                self._settings_repository, "save_public_place_mode", None
+        if persist:
+            save_level = getattr(
+                self._settings_repository, "save_public_place_level", None
             )
-            if callable(save_fn):
-                save_fn(enabled)
+            if callable(save_level):
+                save_level(level)
+            else:
+                save_fn = getattr(
+                    self._settings_repository, "save_public_place_mode", None
+                )
+                if callable(save_fn):
+                    save_fn(enabled)
         set_session_level = getattr(
             self._session, "set_public_place_level", None
         )
-        if level is PublicPlaceLevel.SEPARATION and callable(set_session_level):
-            # Preload MossFormer2 CUDA session asynchronously so switching never
-            # blocks the UI thread and the first recording has zero load delay.
-            self._render_public_place_mode()
-            self._preload_separation_async(
-                startup=False, show_feedback=show_feedback
-            )
-            return
         if callable(set_session_level):
             set_session_level(level)
         else:
@@ -931,36 +964,29 @@ class AppController:
     def _preload_separation_async(
         self, *, startup: bool, show_feedback: bool = True
     ) -> None:
-        set_session_level = getattr(
-            self._session, "set_public_place_level", None
-        )
-        if not callable(set_session_level):
-            return
         preparer = getattr(self._session, "_segment_preparer", None)
-        separator = getattr(preparer, "_separator", None) if preparer is not None else None
-        if separator is None or not getattr(separator, "is_available", False):
-            set_session_level(PublicPlaceLevel.SEPARATION)
+        load_fn = getattr(preparer, "load_separator", None) if preparer is not None else None
+        if not callable(load_fn):
             if startup:
                 self._start_startup_polish_if_needed()
                 return
-            if show_feedback:
-                show_level_feedback = getattr(
-                    self._view, "show_public_place_level_feedback", None
-                )
-                if callable(show_level_feedback):
-                    show_level_feedback(PublicPlaceLevel.SEPARATION)
+            self._apply_committed_public_place_level(
+                PublicPlaceLevel.SEPARATION,
+                persist=True,
+                show_feedback=show_feedback,
+            )
             return
-        if getattr(separator, "is_loaded", False):
-            set_session_level(PublicPlaceLevel.SEPARATION)
+
+        separator = getattr(preparer, "_separator", None)
+        if separator is not None and getattr(separator, "is_loaded", False):
             if startup:
                 self._start_startup_polish_if_needed()
                 return
-            if show_feedback:
-                show_level_feedback = getattr(
-                    self._view, "show_public_place_level_feedback", None
-                )
-                if callable(show_level_feedback):
-                    show_level_feedback(PublicPlaceLevel.SEPARATION)
+            self._apply_committed_public_place_level(
+                PublicPlaceLevel.SEPARATION,
+                persist=True,
+                show_feedback=show_feedback,
+            )
             return
 
         self._operation_busy = True
@@ -968,8 +994,15 @@ class AppController:
         show_loading = getattr(self._view, "show_separation_loading", None)
         if callable(show_loading):
             show_loading()
+
+        def _work() -> bool:
+            ok, err = load_fn(retry=not startup)
+            if not ok:
+                raise RuntimeError(err)
+            return True
+
         self._runner.submit(
-            lambda: set_session_level(PublicPlaceLevel.SEPARATION),
+            _work,
             lambda _res: self._on_separation_loaded(
                 startup=startup, show_feedback=show_feedback
             ),
@@ -985,14 +1018,18 @@ class AppController:
         self._set_view_busy(None)
         if self._shutting_down or self.state is AppState.EXITING:
             return
-        self._render_public_place_mode()
+        self._apply_committed_public_place_level(
+            PublicPlaceLevel.SEPARATION,
+            persist=not startup,
+            show_feedback=(show_feedback and not startup),
+        )
         if startup and (
             self._polish_server is not None
             and self._settings.polish_device is not PolishDevice.OFF
         ):
             self._start_startup_polish_if_needed()
             return
-        if show_feedback or startup:
+        if startup:
             show_level_feedback = getattr(
                 self._view, "show_public_place_level_feedback", None
             )
@@ -1007,12 +1044,22 @@ class AppController:
         self._set_view_busy(None)
         if self._shutting_down or self.state is AppState.EXITING:
             return
-        self._render_public_place_mode()
         self._view.hide_overlay()
-        self._view.show_warning(f"强力分离模型加载失败，已自动降级：{error}")
         if startup:
+            self._apply_committed_public_place_level(
+                PublicPlaceLevel.VOICEPRINT,
+                persist=True,
+                show_feedback=False,
+            )
+            self._view.show_warning(
+                f"强力分离模型加载失败（{error}），已自动降级为声纹过滤。"
+            )
             self._start_startup_polish_if_needed()
             return
+        self._render_public_place_mode()
+        self._view.show_warning(
+            f"强力分离模型加载失败（{error}），仍保持原模式。"
+        )
         self._reload_pending_hotwords()
 
     def _render_public_place_mode(self) -> None:
@@ -1025,9 +1072,21 @@ class AppController:
                 if self._separation_available_provider is not None
                 else False
             )
-            render_level(
-                self.public_place_level, separation_available=sep_avail
+            sep_reason = (
+                self._separation_reason_provider()
+                if self._separation_reason_provider is not None
+                else None
             )
+            try:
+                render_level(
+                    self.public_place_level,
+                    separation_available=sep_avail,
+                    separation_reason=sep_reason,
+                )
+            except TypeError:
+                render_level(
+                    self.public_place_level, separation_available=sep_avail
+                )
             return
         render_fn = getattr(self._view, "render_public_place_mode", None)
         if render_fn is not None:

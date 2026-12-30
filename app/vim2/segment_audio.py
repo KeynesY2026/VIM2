@@ -70,6 +70,29 @@ class PublicPlaceSegmentPreparer:
         return self._separator is not None and self._separator.is_available
 
     @property
+    def separation_unavailable_reason(self) -> str | None:
+        if self._separator is None:
+            return "仅 GPU 可用"
+        return getattr(self._separator, "unavailable_reason", None)
+
+    def load_separator(self, *, retry: bool = True) -> tuple[bool, str]:
+        if self._separator is None:
+            return False, "当前为 CPU 模式，强力分离仅 GPU 可用"
+        self._speaker_guard.ensure_loaded()
+        try:
+            ok = bool(self._separator.ensure_loaded(retry=retry))
+        except TypeError:
+            ok = bool(self._separator.ensure_loaded())
+        if ok:
+            return True, ""
+        reason = (
+            getattr(self._separator, "last_error", None)
+            or getattr(self._separator, "unavailable_reason", None)
+            or "未知错误"
+        )
+        return False, str(reason)
+
+    @property
     def can_separate_live(self) -> bool:
         return (
             self._separation_enabled

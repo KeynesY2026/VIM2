@@ -503,6 +503,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             not has_debug_recordings(paths.debug_recordings_dir),
         ),
         separation_available_provider=lambda: segment_preparer.has_gpu_separator,
+        separation_reason_provider=lambda: segment_preparer.separation_unavailable_reason,
         cancel_speaker_enrollment=_cancel_current_enrollment,
     )
     hotword_editor.changed.connect(controller.hotwords_file_changed)
@@ -523,6 +524,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
     view.render_public_place_level(
         initial_level,
         separation_available=segment_preparer.has_gpu_separator,
+        separation_reason=segment_preparer.separation_unavailable_reason,
     )
     view.render_debug_mode(settings.debug_mode)
 
