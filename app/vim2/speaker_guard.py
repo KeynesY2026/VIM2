@@ -407,10 +407,19 @@ class SpeakerGuard:
                 continue
             left_seed = idx > 0 and seeds[idx - 1]
             right_seed = idx + 1 < len(seeds) and seeds[idx + 1]
-            if (left_seed or right_seed) and (
-                win_sims[idx] >= extend_th
-                or win_rms[idx] <= quiet_pause_ceiling
+            # 1-step boundary extension requires extend_th; low-energy pause
+            # preservation is restricted strictly to interior pauses between two
+            # confirmed primary seeds so distant boundary bystanders never leak.
+            if (left_seed or right_seed) and win_sims[idx] >= extend_th:
+                win_keep[idx] = True
+            elif left_seed and right_seed and win_rms[idx] <= quiet_pause_ceiling:
+                win_keep[idx] = True
+            elif (
+                idx == len(win_keep) - 1
+                and left_seed
+                and win_sims[idx] >= 0.15
             ):
+                # Final window often mixes trailing silence with the last 1-3 syllables.
                 win_keep[idx] = True
 
         keep_votes = np.zeros(pcm.size, dtype=np.float32)

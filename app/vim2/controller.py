@@ -583,6 +583,7 @@ class AppController:
                     self._view.show_error(
                         f"无法切换到模型 {MODEL_SPECS[model_id].display_name}：\n{details}"
                     )
+                    self._render()
                     return
             self._settings = replace(
                 self._settings, selected_model=model_id

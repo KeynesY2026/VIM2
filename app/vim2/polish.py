@@ -992,12 +992,10 @@ class LocalLlmPolisher:
         if rejection_reason is not None:
             logger.warning(
                 "LLM polish output failed validation (reason=%s, orig_len=%d, out_len=%d); "
-                "falling back to raw ASR text | raw=%r | rejected=%r",
+                "falling back to raw ASR text",
                 rejection_reason,
                 len(chunk),
                 len(polished),
-                chunk,
-                polished,
             )
             return chunk, True
 

@@ -1228,9 +1228,11 @@ class VoiceSession:
                     or (len(stripped_pass2) == 1 and stripped_pass2.isascii())
                 ):
                     logging.getLogger(__name__).warning(
-                        "Two-pass segment collapsed (pass2=%r); falling back to Pass-1 preview (%r)",
-                        text,
-                        item.preview_text,
+                        "Two-pass segment collapsed (id=%d pass2_chars=%d preview_chars=%d); "
+                        "falling back to Pass-1 preview",
+                        item.key.segment_id,
+                        len(stripped_pass2),
+                        preview_core,
                     )
                     text = item.preview_text.strip()
 

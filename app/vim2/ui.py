@@ -870,6 +870,13 @@ class DesktopView:
         self.polish_menu.setEnabled(can_configure)
         for action in (self.cpu_model_action, self.gpu_model_action):
             action.setEnabled(can_configure)
+        if self._rendered_model is not None:
+            self.cpu_model_action.setChecked(
+                self._rendered_model is ModelId.CPU
+            )
+            self.gpu_model_action.setChecked(
+                self._rendered_model is ModelId.GPU
+            )
         self.public_place_mode_action.setEnabled(can_configure)
         self.debug_mode_action.setEnabled(can_configure)
         self.reload_hotwords_action.setEnabled(can_configure)
