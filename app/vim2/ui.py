@@ -868,8 +868,8 @@ class DesktopView:
         self._polish_feedback_timer.stop()
         self._polish_feedback_pending = True
         self.overlay.set_message(
-            "正在校准本人声线",
-            "请对着麦克风正常或轻声说话 5 秒",
+            "请朗读（5秒）",
+            "今天天气不错，我正在校准语音输入，测试一二三四五",
             dot_color=QColor(220, 50, 50),
         )
         self.overlay.show_for_window()

@@ -38,7 +38,7 @@ class AppPaths:
 
     @property
     def speaker_profile_file(self) -> Path:
-        return self.config_dir / "speaker_profile.json"
+        return Path.home() / ".vim2" / "speaker_profile.json"
 
     @classmethod
     def from_root(cls, root: Path) -> AppPaths:

@@ -176,7 +176,7 @@ curl.exe -fSL -o .\.models\gtcrn_simple.onnx "https://github.com/k2-fsa/sherpa-o
 curl.exe -fSL -o .\.models\3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 ```
 
-放置后重启 VIM2 即可自动启用，无需安装任何新 Python 依赖。在托盘菜单点击 **“校准本人声线（5秒）”** 对着当前麦克风说话 5 秒，即可一次完成本人声纹录入与麦克风响度自适应校准（保存至 `config\speaker_profile.json`）。
+放置后重启 VIM2 即可自动启用，无需安装任何新 Python 依赖。在托盘菜单点击 **“校准本人声线（5秒）”** 按悬浮条提示朗读约 5 秒，即可一次完成本人声纹录入与麦克风响度自适应校准（仅保存不可逆特征向量至用户目录 `~/.vim2/speaker_profile.json`，不写入仓库目录、不保存原始录音）。
 
 ## 7. 检查安装
 

@@ -18,5 +18,8 @@ def test_all_portable_paths_are_resolved_from_application_root(tmp_path: Path) -
         paths.speaker_model_path
         == root.resolve() / ".models" / "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
     )
-    assert paths.speaker_profile_file == root.resolve() / "config" / "speaker_profile.json"
+    assert (
+        paths.speaker_profile_file
+        == Path.home() / ".vim2" / "speaker_profile.json"
+    )
     assert paths.temp_dir == root.resolve() / "temp"
