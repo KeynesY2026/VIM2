@@ -27,6 +27,7 @@ from vim2.audio_frontend import PublicPlaceAudioProcessor
 from vim2.clipboard import NativeWindowsApi, WindowsClipboardPaster
 from vim2.config import Settings, SettingsRepository
 from vim2.controller import AppController
+from vim2.diagnostics import clear_debug_recordings
 from vim2.foreground import ForegroundWindowTracker
 from vim2.hotkey import (
     HotkeyDispatcher,
@@ -358,6 +359,8 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         public_place_mode=settings.public_place_mode,
         audio_processor=audio_processor,
         speaker_guard=speaker_guard,
+        debug_mode=settings.debug_mode,
+        debug_recordings_dir=paths.debug_recordings_dir,
     )
     runner = QtTaskRunner()
     hotword_editor = HotwordEditorProcess(paths.hotwords_file)
@@ -382,6 +385,9 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             speaker_guard.has_enrolled_profile,
             speaker_guard.is_available,
         ),
+        clear_debug_recordings=lambda: clear_debug_recordings(
+            paths.debug_recordings_dir
+        ),
     )
     hotword_editor.changed.connect(controller.hotwords_file_changed)
     bridge.toggle_requested.connect(controller.toggle_recording)
@@ -396,6 +402,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         lambda: has_llama_cuda_backend(paths)
     )
     view.render_public_place_mode(settings.public_place_mode)
+    view.render_debug_mode(settings.debug_mode)
 
     try:
         hotkey.start()

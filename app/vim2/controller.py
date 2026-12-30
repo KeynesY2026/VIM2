@@ -114,6 +114,7 @@ class AppController:
         enroll_speaker: Callable[[], object] | None = None,
         clear_speaker: Callable[[], None] | None = None,
         speaker_status_provider: Callable[[], tuple[bool, bool]] | None = None,
+        clear_debug_recordings: Callable[[], int] | None = None,
     ) -> None:
         self._machine = machine
         self._settings = settings
@@ -129,6 +130,7 @@ class AppController:
         self._enroll_speaker = enroll_speaker
         self._clear_speaker = clear_speaker
         self._speaker_status_provider = speaker_status_provider
+        self._clear_debug_recordings = clear_debug_recordings
         if preflight_check is not None:
             self._preflight_check: Callable[[ModelId], PreflightResult] | None = (
                 preflight_check
@@ -172,6 +174,10 @@ class AppController:
     @property
     def public_place_mode(self) -> bool:
         return self._settings.public_place_mode
+
+    @property
+    def debug_mode(self) -> bool:
+        return self._settings.debug_mode
 
     @property
     def last_export_error(self) -> str | None:
@@ -750,6 +756,47 @@ class AppController:
         if render_fn is not None:
             render_fn(self.public_place_mode)
 
+    def set_debug_mode(self, enabled: bool) -> None:
+        target = bool(enabled)
+        if (
+            self._shutting_down
+            or self.state is not AppState.READY
+            or self._operation_busy
+        ):
+            self._render_debug_mode()
+            return
+        if target is self.debug_mode:
+            self._render_debug_mode()
+            return
+        self._settings = replace(self._settings, debug_mode=target)
+        save_fn = getattr(
+            self._settings_repository, "save_debug_mode", None
+        )
+        if save_fn is not None:
+            save_fn(target)
+        set_session_debug = getattr(
+            self._session, "set_debug_mode", None
+        )
+        if callable(set_session_debug):
+            set_session_debug(target)
+        if not target and self._clear_debug_recordings is not None:
+            removed = self._clear_debug_recordings()
+            logger.info(
+                "Debug mode disabled; cleared %d cached debug file(s)",
+                removed,
+            )
+        self._render_debug_mode()
+        show_feedback = getattr(
+            self._view, "show_debug_mode_feedback", None
+        )
+        if callable(show_feedback):
+            show_feedback(target)
+
+    def _render_debug_mode(self) -> None:
+        render_fn = getattr(self._view, "render_debug_mode", None)
+        if render_fn is not None:
+            render_fn(self.debug_mode)
+
     def _render_speaker_enrollment(self) -> None:
         render_fn = getattr(self._view, "render_speaker_enrollment", None)
         if render_fn is None or self._speaker_status_provider is None:
@@ -844,5 +891,6 @@ class AppController:
         self._view.render_state(self.state, self.selected_model)
         self._render_polish()
         self._render_public_place_mode()
+        self._render_debug_mode()
         self._render_speaker_enrollment()
         self._reload_pending_hotwords()

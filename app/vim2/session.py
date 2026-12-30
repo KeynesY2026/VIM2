@@ -15,7 +15,11 @@ from vim2.audio_frontend import (
     PublicPlaceAudioProcessor,
 )
 from vim2.speaker_guard import SpeakerGuard
-from vim2.diagnostics import write_failure_audio, write_failure_case
+from vim2.diagnostics import (
+    save_debug_recording,
+    write_failure_audio,
+    write_failure_case,
+)
 from vim2.draft import GpuGenerationLimitError
 from vim2.models import ModelId
 from vim2.postprocessing import (
@@ -109,6 +113,8 @@ class VoiceSession:
         public_place_mode: bool = False,
         audio_processor: PublicPlaceAudioProcessor | None = None,
         speaker_guard: SpeakerGuard | None = None,
+        debug_mode: bool = False,
+        debug_recordings_dir: Path | None = None,
     ) -> None:
         self._machine = state_machine
         self._recorder = recorder
@@ -149,6 +155,8 @@ class VoiceSession:
         self._public_place_mode = public_place_mode
         self._audio_processor = audio_processor
         self._speaker_guard = speaker_guard
+        self._debug_mode = debug_mode
+        self._debug_recordings_dir = debug_recordings_dir
         self._processed_buffer = ProcessedAudioBuffer()
 
     @property
@@ -165,6 +173,13 @@ class VoiceSession:
         set_mode = getattr(preview_engine, "set_public_place_mode", None)
         if callable(set_mode):
             set_mode(self._public_place_mode)
+
+    @property
+    def debug_mode(self) -> bool:
+        return self._debug_mode
+
+    def set_debug_mode(self, enabled: bool) -> None:
+        self._debug_mode = bool(enabled)
 
     def _use_public_place_frontend(self) -> bool:
         return self._public_place_mode and self._audio_processor is not None
@@ -642,6 +657,12 @@ class VoiceSession:
                 formatted_text = self._text_postprocessor.process(text)
             if formatted_text and not self._shutting_down:
                 self._paster.paste(formatted_text, self._target_window)
+            self._maybe_save_debug_recording(
+                artifact=artifact,
+                raw_text=text,
+                reference_text=reference_text,
+                final_text=formatted_text,
+            )
             return formatted_text
         finally:
             self._recorder.discard(artifact)
@@ -651,6 +672,87 @@ class VoiceSession:
             self._reset_live_draft()
             if manage_state and not self._shutting_down:
                 self._machine.transition_to(AppState.READY)
+
+    def _maybe_save_debug_recording(
+        self,
+        *,
+        artifact: AudioArtifact,
+        raw_text: str,
+        reference_text: str,
+        final_text: str,
+    ) -> None:
+        if (
+            not self._debug_mode
+            or self._debug_recordings_dir is None
+            or artifact.frame_count <= 0
+        ):
+            return
+        try:
+            segments_info: list[dict[str, object]] = []
+            with self._segment_store._lock:
+                for sid in sorted(self._segment_store._records):
+                    rec = self._segment_store._records[sid]
+                    if rec.status.value == "superseded":
+                        continue
+                    segments_info.append(
+                        {
+                            "id": sid,
+                            "start_s": round(rec.start_frame / artifact.sample_rate, 3),
+                            "end_s": round(rec.end_frame / artifact.sample_rate, 3),
+                            "forced_split": rec.forced_split,
+                            "status": rec.status.value,
+                            "pass1_preview": rec.preview_text,
+                            "pass2_final": rec.final_text,
+                            "error": rec.error,
+                        }
+                    )
+            frontend_stats: dict[str, object] | None = None
+            if self._use_public_place_frontend() and self._audio_processor is not None:
+                st = self._audio_processor.summary()
+                frontend_stats = {
+                    "backend": st.backend,
+                    "total_frames": st.total_frames,
+                    "loud_gated_ratio": round(st.loud_gated_ratio, 4),
+                    "raw_rms_p50": round(st.raw_rms_p50, 6),
+                    "out_rms_p50": round(st.out_rms_p50, 6),
+                    "noise_floor_rms": round(
+                        self._audio_processor.effective_noise_floor_rms, 6
+                    ),
+                    "activate_below_rms": round(
+                        self._audio_processor.effective_activate_below_rms, 6
+                    ),
+                }
+            saved = save_debug_recording(
+                self._debug_recordings_dir,
+                artifact,
+                {
+                    "model_id": self._model_id.value if self._model_id else None,
+                    "public_place_mode": self._public_place_mode,
+                    "speaker_enrolled": bool(
+                        self._speaker_guard is not None
+                        and self._speaker_guard.has_enrolled_profile
+                    ),
+                    "duration_seconds": round(artifact.duration_seconds, 3),
+                    "sample_rate": artifact.sample_rate,
+                    "frames": artifact.frame_count,
+                    "warnings": list(artifact.warnings),
+                    "frontend_stats": frontend_stats,
+                    "segments": segments_info,
+                    "raw_text": raw_text,
+                    "reference_text": reference_text,
+                    "final_text": final_text,
+                },
+            )
+            logging.getLogger(__name__).info(
+                "Debug recording saved: %s (%.2fs, segments=%d)",
+                saved.name,
+                artifact.duration_seconds,
+                len(segments_info),
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Failed to save debug recording", exc_info=True
+            )
 
     def cancel(self) -> None:
         self._preview_policy_approved = False
@@ -1246,7 +1348,7 @@ class VoiceSession:
             active_start_frame=self._segmenter.active_start_frame,
         )
         if safe_frame > 0:
-            if callable(release_before):
+            if callable(release_before) and not self._debug_mode:
                 release_before(safe_frame)
             if self._use_public_place_frontend():
                 self._processed_buffer.release_before(safe_frame)

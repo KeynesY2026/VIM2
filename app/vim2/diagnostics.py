@@ -10,6 +10,7 @@ import threading
 import zipfile
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from types import ModuleType
@@ -47,6 +48,55 @@ def write_failure_audio(destination: Path, audio: AudioArtifact) -> None:
                 stream, audio.samples, audio.sample_rate,
                 format="WAV", subtype="FLOAT",
             )
+
+
+def save_debug_recording(
+    directory: Path,
+    audio: AudioArtifact,
+    metadata: dict[str, object],
+    *,
+    max_entries: int = 100,
+) -> Path:
+    """Save a timestamped raw WAV + JSON metadata pair and keep only the latest `max_entries`."""
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    wav_path = directory / f"{stamp}-raw.wav"
+    meta_path = directory / f"{stamp}-meta.json"
+    write_failure_audio(wav_path, audio)
+    with _atomic_export(meta_path) as temporary:
+        temporary.write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    # Trim oldest pairs beyond max_entries
+    wav_files = sorted(directory.glob("*-raw.wav"))
+    if len(wav_files) > max_entries:
+        for old_wav in wav_files[: len(wav_files) - max_entries]:
+            old_wav.unlink(missing_ok=True)
+            old_meta = old_wav.with_name(
+                old_wav.name.replace("-raw.wav", "-meta.json")
+            )
+            old_meta.unlink(missing_ok=True)
+    return wav_path
+
+
+def clear_debug_recordings(directory: Path) -> int:
+    """Immediately delete all cached debug recordings and metadata files."""
+    if not directory.is_dir():
+        return 0
+    removed = 0
+    for pattern in ("*-raw.wav", "*-meta.json", ".vim2-failure-*.tmp"):
+        for path in directory.glob(pattern):
+            try:
+                path.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                logging.getLogger(__name__).warning(
+                    "Unable to delete debug recording file: %s",
+                    path,
+                    exc_info=True,
+                )
+    return removed
 
 
 def write_failure_case(

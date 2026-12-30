@@ -40,6 +40,10 @@ class AppPaths:
     def speaker_profile_file(self) -> Path:
         return Path.home() / ".vim2" / "speaker_profile.json"
 
+    @property
+    def debug_recordings_dir(self) -> Path:
+        return Path.home() / ".vim2" / "debug-recordings"
+
     @classmethod
     def from_root(cls, root: Path) -> AppPaths:
         resolved = root.resolve()

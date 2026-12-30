@@ -292,3 +292,25 @@ def test_public_place_mode_rejects_non_bool(
     with pytest.raises(ValueError, match="public_place_mode"):
         SettingsRepository(config_dir).load()
 
+
+def test_debug_mode_writes_only_to_local_settings_not_repo_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home_dir = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home_dir))
+    config_dir = tmp_path / "config"
+    repo = SettingsRepository(config_dir)
+    assert repo.load().debug_mode is False
+
+    repo.save_debug_mode(True)
+    assert repo.load().debug_mode is True
+    assert not (config_dir / "settings.json").exists()
+    local_data = json.loads(
+        (home_dir / ".vim2" / "settings.local.json").read_text(encoding="utf-8")
+    )
+    assert local_data["debug_mode"] is True
+
+    repo.save_debug_mode(False)
+    assert repo.load().debug_mode is False
+
+

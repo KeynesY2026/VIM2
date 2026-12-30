@@ -51,6 +51,7 @@ class Settings:
     polish_model: PolishModelId = DEFAULT_POLISH_MODEL
     polish_timeout_ms: int = DEFAULT_POLISH_TIMEOUT_MS
     public_place_mode: bool = False
+    debug_mode: bool = False
 
 
 class SettingsRepository:
@@ -140,6 +141,10 @@ class SettingsRepository:
         if not isinstance(public_place_mode, bool):
             raise ValueError("public_place_mode must be a boolean")
 
+        debug_mode = values.get("debug_mode", False)
+        if not isinstance(debug_mode, bool):
+            raise ValueError("debug_mode must be a boolean")
+
         raw_polish_device = values.get("polish_device", DEFAULT_POLISH_DEVICE)
         try:
             polish_device = PolishDevice(raw_polish_device)
@@ -200,12 +205,14 @@ class SettingsRepository:
             polish_model=polish_model,
             polish_timeout_ms=polish_timeout_ms,
             public_place_mode=public_place_mode,
+            debug_mode=debug_mode,
         )
 
     def save(self, settings: Settings) -> None:
         self._config_dir.mkdir(parents=True, exist_ok=True)
         settings_values = asdict(settings)
         settings_values.pop("hotkey")
+        settings_values.pop("debug_mode", None)
         settings_values["selected_model"] = settings.selected_model.value
         settings_values["polish_device"] = settings.polish_device.value
         settings_values["polish_model"] = settings.polish_model.value
@@ -238,6 +245,29 @@ class SettingsRepository:
 
     def save_public_place_mode(self, enabled: bool) -> None:
         self._update_settings({"public_place_mode": bool(enabled)})
+
+    def save_debug_mode(self, enabled: bool) -> None:
+        self._update_local_settings({"debug_mode": bool(enabled)})
+
+    def _update_local_settings(self, updates: dict[str, object]) -> None:
+        settings_path = self._local_settings_path
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_values: dict[str, object] = {}
+        if settings_path.is_file():
+            settings_values = json.loads(
+                settings_path.read_text(encoding="utf-8")
+            )
+        settings_values.update(updates)
+        self._write_atomic(
+            settings_path,
+            json.dumps(
+                settings_values,
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+        )
 
     def _update_settings(self, updates: dict[str, object]) -> None:
         settings_path = (

@@ -477,6 +477,7 @@ class DesktopView:
             action.setCheckable(True)
         self.polish_off_action.setChecked(True)
         self._rendered_public_place_mode = False
+        self._rendered_debug_mode = False
         self._rendered_speaker_enrolled = False
         self._rendered_speaker_available = False
         self.public_place_mode_action = QAction("公共场所模式（轻声优先）")
@@ -487,6 +488,10 @@ class DesktopView:
         self.enroll_speaker_action.setEnabled(False)
         self.clear_speaker_action = QAction("清除本人声线")
         self.clear_speaker_action.setEnabled(False)
+        self.debug_mode_action = QAction("调试模式（保存最近100条录音）")
+        self.debug_mode_action.setCheckable(True)
+        self.debug_mode_action.setChecked(False)
+        self.debug_mode_action.setEnabled(False)
         self.open_hotwords_action = QAction("打开热词文件")
         self.reload_hotwords_action = QAction("重新加载热词")
         self.about_action = QAction("关于")
@@ -501,6 +506,8 @@ class DesktopView:
         self.menu.addAction(self.public_place_mode_action)
         self.menu.addAction(self.enroll_speaker_action)
         self.menu.addAction(self.clear_speaker_action)
+        self.menu.addSeparator()
+        self.menu.addAction(self.debug_mode_action)
         self.menu.addSeparator()
         self.menu.addAction(self.open_hotwords_action)
         self.menu.addAction(self.reload_hotwords_action)
@@ -579,6 +586,11 @@ class DesktopView:
             lambda: getattr(
                 controller, "clear_speaker_voice", lambda: None
             )()
+        )
+        self.debug_mode_action.triggered.connect(
+            lambda checked=False: getattr(
+                controller, "set_debug_mode", lambda _v: None
+            )(bool(checked))
         )
         self.open_hotwords_action.triggered.connect(
             controller.open_hotwords_file
@@ -849,6 +861,28 @@ class DesktopView:
         self.overlay.show_for_window()
         self._polish_feedback_timer.start()
 
+    def render_debug_mode(self, enabled: bool) -> None:
+        self._rendered_debug_mode = bool(enabled)
+        self.debug_mode_action.setChecked(self._rendered_debug_mode)
+
+    def show_debug_mode_feedback(self, enabled: bool) -> None:
+        self._polish_feedback_timer.stop()
+        self._polish_feedback_pending = True
+        if enabled:
+            self.overlay.set_message(
+                "已开启调试模式",
+                "自动保留最近 100 条录音与日志",
+                dot_color=QColor(60, 180, 75),
+            )
+        else:
+            self.overlay.set_message(
+                "已关闭调试模式",
+                "已清空全部缓存录音",
+                dot_color=QColor(60, 180, 75),
+            )
+        self.overlay.show_for_window()
+        self._polish_feedback_timer.start()
+
     def render_speaker_enrollment(
         self, *, enrolled: bool, available: bool
     ) -> None:
@@ -908,6 +942,9 @@ class DesktopView:
             self.model_menu.setEnabled(capabilities.can_switch_model)
             self.polish_menu.setEnabled(capabilities.can_switch_model)
             self.public_place_mode_action.setEnabled(
+                capabilities.can_switch_model
+            )
+            self.debug_mode_action.setEnabled(
                 capabilities.can_switch_model
             )
             for action in (
