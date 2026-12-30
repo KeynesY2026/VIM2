@@ -848,17 +848,24 @@ class VoiceSession:
                 self._segment_store.mark_failed(item.key, str(exc))
                 continue
 
+            speaker_note = ""
             if self._public_place_mode and self._speaker_guard is not None:
                 check = self._speaker_guard.verify_segment(
                     audio.samples, audio.sample_rate
                 )
+                sim_val = (
+                    f"{check.similarity:.3f}"
+                    if check.similarity is not None
+                    else "n/a"
+                )
+                speaker_note = f" speaker={check.source}({sim_val})"
                 if not check.accepted:
                     logging.getLogger(__name__).info(
                         "Two-pass segment rejected by speaker guard: id=%d dur=%.2fs "
-                        "sim=%.3f source=%s | pass1=%r",
+                        "sim=%s source=%s | pass1=%r",
                         item.key.segment_id,
                         audio.duration_seconds,
-                        check.similarity if check.similarity is not None else -1.0,
+                        sim_val,
                         check.source,
                         item.preview_text,
                     )
@@ -935,12 +942,13 @@ class VoiceSession:
                     text = item.preview_text.strip()
 
             logging.getLogger(__name__).info(
-                "Two-pass segment refined: id=%d dur=%.2fs refine=%.2fs chars=%d "
+                "Two-pass segment refined: id=%d dur=%.2fs refine=%.2fs chars=%d%s "
                 "| pass1=%r | pass2=%r",
                 item.key.segment_id,
                 audio.duration_seconds,
                 monotonic() - t_refine,
                 len(text),
+                speaker_note,
                 item.preview_text,
                 text,
             )
