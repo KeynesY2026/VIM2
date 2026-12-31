@@ -29,6 +29,7 @@ class SegmentAudioPreparer(Protocol):
         self,
         audio: AudioArtifact,
         *,
+        raw_audio: AudioArtifact | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PreparedSegment: ...
 
@@ -160,6 +161,7 @@ class PublicPlaceSegmentPreparer:
         self,
         audio: AudioArtifact,
         *,
+        raw_audio: AudioArtifact | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PreparedSegment:
         if cancel_event is not None and cancel_event.is_set():
@@ -179,7 +181,9 @@ class PublicPlaceSegmentPreparer:
 
         # Shared CPU / fallback lightweight path
         masked = self._speaker_guard.mask_non_primary_audio(
-            audio.samples, audio.sample_rate
+            audio.samples,
+            audio.sample_rate,
+            guide_samples=raw_audio.samples if raw_audio is not None else None,
         )
         if not masked.accepted:
             return PreparedSegment(

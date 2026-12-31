@@ -94,6 +94,60 @@ class PreflightChecker:
 
         return PreflightResult(tuple(errors), tuple(warnings))
 
+    def model_unavailable_reason(
+        self,
+        model_id: ModelId,
+        *,
+        check_cuda: bool = True,
+    ) -> str | None:
+        spec = MODEL_SPECS[model_id]
+        if spec.backend is ModelBackend.SHERPA_ONNX_CPU:
+            modules = (
+                "PySide6",
+                "sounddevice",
+                "sherpa_onnx",
+                "numpy",
+                "soundfile",
+            )
+        else:
+            modules = (
+                "torch",
+                "torchaudio",
+                "PySide6",
+                "sounddevice",
+                "sherpa_onnx",
+                "numpy",
+                "soundfile",
+                "transformers",
+            )
+        missing = [
+            module
+            for module in modules
+            if self._dependency_finder(module) is None
+        ]
+        if missing:
+            if len(missing) <= 2:
+                return f"缺少 {' / '.join(missing)}"
+            return f"缺少 {missing[0]} 等 {len(missing)} 个依赖"
+
+        model_dir = self._paths.models_dir / spec.directory_name
+        if validate_model_directory(model_dir, spec.backend):
+            return "缺少模型"
+
+        if (
+            check_cuda
+            and spec.backend is ModelBackend.FUNASR_TWO_PASS_CUDA
+            and "torch" in sys.modules
+        ):
+            try:
+                torch_mod = sys.modules["torch"]
+                if not torch_mod.cuda.is_available():
+                    return "未检测到 CUDA"
+            except Exception:
+                return "未检测到 CUDA"
+
+        return None
+
     def _check_optional_gpu_separation(
         self, *, check_cuda: bool
     ) -> list[str]:

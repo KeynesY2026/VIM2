@@ -66,6 +66,46 @@ def test_mossformer_refuses_cpu_only_ort_provider(tmp_path: Path) -> None:
     assert missing_sep.unavailable_reason == "缺少模型"
 
 
+def test_mossformer_configures_bounded_cuda_arena_options(tmp_path: Path) -> None:
+    model_file = tmp_path / "mossformer2_ss_16k.onnx"
+    model_file.write_bytes(b"fake")
+    captured: dict[str, object] = {}
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.log_severity_level = 0
+            self.enable_mem_pattern = True
+
+    class _FakeSession:
+        def __init__(self, path, sess_options=None, providers=None) -> None:
+            captured["sess_options"] = sess_options
+            captured["providers"] = providers
+
+        def get_providers(self) -> list[str]:
+            return ["CUDAExecutionProvider"]
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="mix")]
+
+        def get_outputs(self):
+            return [SimpleNamespace(name="out")]
+
+    fake_ort = SimpleNamespace(
+        get_available_providers=lambda: ["CUDAExecutionProvider"],
+        SessionOptions=_FakeSessionOptions,
+        InferenceSession=_FakeSession,
+    )
+    sep = MossFormerGpuSeparator(model_file, ort_module=fake_ort)
+    assert sep.ensure_loaded() is True
+    assert captured["sess_options"].enable_mem_pattern is False
+    providers = captured["providers"]
+    assert isinstance(providers, list) and len(providers) == 1
+    ep_name, ep_opts = providers[0]
+    assert ep_name == "CUDAExecutionProvider"
+    assert ep_opts["arena_extend_strategy"] == "kSameAsRequested"
+    assert ep_opts["cudnn_conv_algo_search"] == "HEURISTIC"
+
+
 def test_segment_preparer_picks_matching_separated_track_and_marks_modified(
     tmp_path: Path,
 ) -> None:

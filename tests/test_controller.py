@@ -1102,3 +1102,48 @@ def test_controller_enforces_voiceprint_prerequisite_and_downgrades_to_denoise_o
     assert controller.public_place_level is PublicPlaceLevel.OFF
 
 
+def test_late_preview_completion_after_stop_does_not_overwrite_finalizing_ui(
+    tmp_path: Path,
+) -> None:
+    queued: list[tuple[object, object, object]] = []
+
+    class _DeferredRunner:
+        def submit(self, fn, on_success, on_error) -> None:
+            queued.append((fn, on_success, on_error))
+
+    machine = StateMachine()
+    recognizer = FakeLifecycleRecognizer(["partial", "final"])
+    recorder = FakeRecorder(tmp_path)
+    paster = FakePaster()
+    view = FakeView()
+    repository = FakeSettingsRepository()
+    controller = AppController(
+        machine=machine,
+        settings=Settings(selected_model=ModelId.CPU),
+        settings_repository=repository,
+        recognizer=recognizer,
+        session=VoiceSession(machine, recorder, recognizer, paster),
+        view=view,
+        task_runner=_DeferredRunner(),
+        foreground_window=lambda: 321,
+    )
+    controller.start()
+    fn, ok, _ = queued.pop(0)
+    ok(fn())
+
+    controller.toggle_recording()
+    controller.request_preview()
+    assert len(queued) == 1
+
+    # User presses stop while preview is still running -> UI enters FINALIZING
+    controller.toggle_recording()
+    assert view.states[-1] is AppState.FINALIZING
+
+    # Late preview callback arrives after stop: must NOT call show_preview
+    # and revert the overlay back to red recording state.
+    _prev_fn, prev_ok, _ = queued.pop(0)
+    prev_ok("partial")
+    assert view.previews == []
+
+
+

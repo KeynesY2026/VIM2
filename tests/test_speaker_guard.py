@@ -171,3 +171,65 @@ def test_mask_non_primary_audio_silences_bystander_prefix_in_mixed_segment(
     assert res.samples.size < mixed.size
     assert float(np.mean(res.samples[-16_000 * 2 :])) > 0.045
 
+
+def test_mask_non_primary_audio_uses_guide_samples_to_preserve_target_audio(
+    tmp_path: Path,
+) -> None:
+    model_file = tmp_path / "speaker.onnx"
+    model_file.write_bytes(b"fake")
+    fake_sherpa = _fake_sherpa_with_mapping(
+        lambda wav: [1.0, 0.0] if float(np.mean(wav)) >= 0 else [0.0, 1.0]
+    )
+    guard = SpeakerGuard(
+        model_path=model_file,
+        similarity_threshold=0.35,
+        sherpa_module=fake_sherpa,
+    )
+    guard.enroll(np.full(16_000 * 2, 0.05, dtype=np.float32), 16_000)
+
+    # Simulate denoised target whose speaker features drifted (-0.02),
+    # while raw guide audio still matches the enrolled primary speaker (+0.05).
+    target = np.full(16_000 * 2, -0.02, dtype=np.float32)
+    guide = np.full(16_000 * 2, 0.05, dtype=np.float32)
+
+    res = guard.mask_non_primary_audio(target, 16_000, guide_samples=guide)
+    assert res.accepted is True
+    assert res.kept_ratio == pytest.approx(1.0)
+    assert np.array_equal(res.samples, target)
+
+
+def test_mask_non_primary_audio_uses_guide_samples_for_windowed_long_segment(
+    tmp_path: Path,
+) -> None:
+    model_file = tmp_path / "speaker.onnx"
+    model_file.write_bytes(b"fake")
+    fake_sherpa = _fake_sherpa_with_mapping(
+        lambda wav: [1.0, 0.0] if float(np.mean(wav)) >= 0 else [0.0, 1.0]
+    )
+    guard = SpeakerGuard(
+        model_path=model_file,
+        similarity_threshold=0.35,
+        sherpa_module=fake_sherpa,
+    )
+    guard.enroll(np.full(16_000 * 2, 0.05, dtype=np.float32), 16_000)
+
+    # 6s mixed segment: guide has 3s bystander (-0.05) + 3s primary (+0.05),
+    # while target is uniformly drifted (-0.02) so only guide can separate them.
+    guide = np.concatenate(
+        [
+            np.full(16_000 * 3, -0.05, dtype=np.float32),
+            np.full(16_000 * 3, 0.05, dtype=np.float32),
+        ]
+    )
+    target = np.full(16_000 * 6, -0.02, dtype=np.float32)
+
+    res = guard.mask_non_primary_audio(target, 16_000, guide_samples=guide)
+    assert res.accepted is True
+    assert res.source == "enrolled_masked"
+    assert 0.35 <= res.kept_ratio <= 0.70
+    assert res.samples.size < target.size
+    # Kept audio comes from target (-0.02), not guide (+0.05)
+    assert float(np.mean(res.samples[-16_000 * 2 :])) < -0.015
+
+
+

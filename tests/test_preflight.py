@@ -102,6 +102,49 @@ def test_preflight_reports_missing_portable_dependencies(
     )
 
 
+def test_preflight_model_unavailable_reason_reports_missing_packages_and_model(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    all_present = lambda _name: object()
+
+    missing_pkg_checker = PreflightChecker(
+        paths,
+        python_version=(3, 13, 0),
+        dependency_finder=lambda name: (
+            None if name in ("torch", "transformers") else object()
+        ),
+    )
+    assert (
+        missing_pkg_checker.model_unavailable_reason(
+            ModelId.GPU, check_cuda=False
+        )
+        == "缺少 torch / transformers"
+    )
+
+    missing_model_checker = PreflightChecker(
+        paths,
+        python_version=(3, 13, 0),
+        dependency_finder=all_present,
+    )
+    assert (
+        missing_model_checker.model_unavailable_reason(
+            ModelId.GPU, check_cuda=False
+        )
+        == "缺少模型"
+    )
+
+    _create_minimal_model(
+        paths.models_dir / MODEL_SPECS[ModelId.GPU].directory_name
+    )
+    assert (
+        missing_model_checker.model_unavailable_reason(
+            ModelId.GPU, check_cuda=False
+        )
+        is None
+    )
+
+
 def test_cpu_preflight_requires_sherpa_but_not_cuda_runtime(
     tmp_path: Path,
 ) -> None:

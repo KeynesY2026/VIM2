@@ -333,7 +333,7 @@ class AppController:
             return
         if self.state is AppState.LIVE_TRANSCRIBING:
             self._machine.transition_to(AppState.RECORDING)
-        if result is not None:
+        if result is not None and not self._stop_requested and not self._cancel_requested:
             show_two_pass = getattr(self._view, "show_two_pass_preview", None)
             if (
                 bool(getattr(self._session, "uses_two_pass", False))

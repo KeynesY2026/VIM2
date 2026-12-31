@@ -243,3 +243,17 @@ def test_processor_calibrate_microphone_adapts_noise_floor_and_activate_threshol
     assert proc.effective_noise_floor_rms == pytest.approx(0.0003)
     assert proc.effective_activate_below_rms == pytest.approx(0.015)
 
+
+def test_whisper_agc_does_not_overshoot_normal_speech_after_quiet_pause() -> None:
+    proc = PublicPlaceAudioProcessor(denoiser_model_path=None)
+    quiet_lead = _sine(400.0, 0.004, 0.6)  # RMS ~0.0028 -> ramps AGC gain up
+    normal_speech = _sine(400.0, 0.10, 0.6)  # RMS ~0.0707 -> normal speech burst
+    signal = np.concatenate([quiet_lead, normal_speech])
+
+    out = proc.process(signal)
+    burst_out = out[quiet_lead.size :]
+    # Must drop gain rapidly without clipping normal speech near the 0.95 limiter
+    assert float(np.max(np.abs(burst_out))) < 0.25
+    assert _rms(burst_out[1600:]) < _rms(normal_speech[1600:]) * 1.25
+
+

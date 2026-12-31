@@ -621,6 +621,80 @@ def test_tray_menu_supports_cpu_model() -> None:
     assert not view.gpu_model_action.isChecked()
 
 
+def test_tray_menu_styles_unavailable_items_with_icon_strikethrough_and_reason() -> None:
+    from vim2.config import PublicPlaceLevel
+    from vim2.polish import PolishDevice, PolishModelId
+
+    _app()
+    view = DesktopView()
+    try:
+        view.bind_model_availability(
+            lambda mid: "缺少 torch / transformers" if mid is ModelId.GPU else None
+        )
+        view.bind_polish_availability(
+            lambda: False,
+            model_provider=lambda mid: mid is PolishModelId.QWEN3_1_7B,
+            runtime_provider=lambda dev: dev is PolishDevice.GPU,
+        )
+        view.render_state(AppState.READY, model_id=ModelId.CPU)
+        view.render_polish(PolishDevice.OFF, PolishModelId.QWEN3_1_7B)
+        view.render_public_place_level(
+            PublicPlaceLevel.OFF,
+            separation_available=False,
+            separation_reason="缺少 onnxruntime-gpu",
+        )
+        view.render_speaker_enrollment(enrolled=False, available=False)
+
+        # Available CPU ASR model has clean normal style
+        assert view.cpu_model_action.isEnabled()
+        assert view.cpu_model_action.icon().isNull()
+        assert not view.cpu_model_action.font().strikeOut()
+
+        # Unavailable GPU ASR model has prohibited icon + strikethrough + reason
+        assert not view.gpu_model_action.isEnabled()
+        assert not view.gpu_model_action.icon().isNull()
+        assert view.gpu_model_action.font().strikeOut()
+        assert "不可用：缺少 torch / transformers" in view.gpu_model_action.text()
+
+        # Missing llama-server on CPU polish and missing CUDA on GPU polish
+        assert not view.polish_cpu_action.isEnabled()
+        assert view.polish_cpu_action.font().strikeOut()
+        assert not view.polish_cpu_action.icon().isNull()
+        assert "不可用：缺少 llama-server" in view.polish_cpu_action.text()
+
+        assert not view.polish_gpu_action.isEnabled()
+        assert view.polish_gpu_action.font().strikeOut()
+        assert not view.polish_gpu_action.icon().isNull()
+        assert "不可用：未检测到 CUDA" in view.polish_gpu_action.text()
+
+        # Missing speaker model and onnxruntime-gpu in public-place menu
+        assert not view.enroll_speaker_action.isEnabled()
+        assert view.enroll_speaker_action.font().strikeOut()
+        assert "不可用：缺少声纹模型" in view.enroll_speaker_action.text()
+
+        assert not view.public_place_voiceprint_action.isEnabled()
+        assert view.public_place_voiceprint_action.font().strikeOut()
+        assert "不可用：缺少声纹模型" in view.public_place_voiceprint_action.text()
+
+        assert not view.public_place_separation_action.isEnabled()
+        assert view.public_place_separation_action.font().strikeOut()
+        assert "不可用：缺少 onnxruntime-gpu" in view.public_place_separation_action.text()
+
+        # Transient CUDA load failure remains clickable for retry (no strikethrough)
+        view.render_speaker_enrollment(enrolled=True, available=True)
+        view.render_public_place_level(
+            PublicPlaceLevel.VOICEPRINT,
+            separation_available=False,
+            separation_reason="CUDA 加载失败",
+        )
+        assert view.public_place_separation_action.isEnabled()
+        assert not view.public_place_separation_action.font().strikeOut()
+        assert view.public_place_separation_action.icon().isNull()
+        assert "点击重试" in view.public_place_separation_action.text()
+    finally:
+        view.overlay.close()
+
+
 def test_unlimited_recording_timer_and_three_layer_preview() -> None:
     _app()
     view = DesktopView()

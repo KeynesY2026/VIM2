@@ -14,8 +14,10 @@ logger = logging.getLogger(__name__)
 _ALIGN_STEP = 2048
 _ALIGN_TAIL = 8
 _MAX_CHUNK_SECONDS = 30.0
-_CHUNK_WINDOW_SECONDS = 5.0
+_CHUNK_WINDOW_SECONDS = 3.0
 _CHUNK_OVERLAP_SECONDS = 0.5
+_LOW_VRAM_THRESHOLD_BYTES = 6 * 1024 * 1024 * 1024
+_LOW_VRAM_ORT_LIMIT_BYTES = 1280 * 1024 * 1024
 
 
 class MossFormerGpuSeparator:
@@ -136,10 +138,26 @@ class MossFormerGpuSeparator:
 
             opts = ort.SessionOptions()
             opts.log_severity_level = 3
+            # Dynamic-length audio chunks fragment ORT's static mem pattern cache.
+            opts.enable_mem_pattern = False
+            cuda_options: dict[str, Any] = {
+                "arena_extend_strategy": "kSameAsRequested",
+                "cudnn_conv_algo_search": "HEURISTIC",
+                "do_copy_in_default_stream": True,
+            }
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    _free, total_vram = torch.cuda.mem_get_info()
+                    if total_vram <= _LOW_VRAM_THRESHOLD_BYTES:
+                        cuda_options["gpu_mem_limit"] = _LOW_VRAM_ORT_LIMIT_BYTES
+            except Exception:
+                pass
             sess = ort.InferenceSession(
                 str(self._model_path),
                 sess_options=opts,
-                providers=["CUDAExecutionProvider"],
+                providers=[("CUDAExecutionProvider", cuda_options)],
             )
             if "CUDAExecutionProvider" not in sess.get_providers():
                 self._last_error = "MossFormer2 未能挂载到 CUDAExecutionProvider"
@@ -201,9 +219,9 @@ class MossFormerGpuSeparator:
     ) -> tuple[np.ndarray, np.ndarray] | None:
         """Separate 16kHz mono float32 mixture into two equal-length tracks.
 
-        Audio longer than 5.0s is processed in overlapping 5.0s chunks (0.5s
+        Audio longer than 3.0s is processed in overlapping 3.0s chunks (0.5s
         overlap with correlation-based permutation alignment and crossfade) to
-        cap peak CUDA activation VRAM at ~550 MiB so 4GB GPUs never OOM.
+        cap peak CUDA activation VRAM so 4GB GPUs stay clear of WDDM paging.
         """
         pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
         if pcm.size == 0 or sample_rate != 16_000:

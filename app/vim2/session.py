@@ -940,6 +940,17 @@ class VoiceSession:
             return self._processed_buffer.read_range(start_frame, end_frame)
         return self._recorder.read_range(start_frame, end_frame)
 
+    def _read_raw_range(self, start_frame: int, end_frame: int) -> AudioArtifact | None:
+        if not self._use_public_place_frontend():
+            return None
+        read_range = getattr(self._recorder, "read_range", None)
+        if not callable(read_range):
+            return None
+        try:
+            return read_range(start_frame, end_frame)
+        except (RuntimeError, ValueError):
+            return None
+
     def _two_pass_buffer_bounds(self) -> tuple[int, int]:
         if self._use_public_place_frontend():
             return (
@@ -1239,9 +1250,26 @@ class VoiceSession:
             speaker_note = ""
             segment_was_masked = False
             if self._voiceprint_active and self._segment_preparer is not None:
-                prepared = self._segment_preparer.prepare(
-                    audio, cancel_event=cancel_event
-                )
+                raw_guide = self._read_raw_range(item.start_frame, item.end_frame)
+                try:
+                    if raw_guide is not None:
+                        try:
+                            prepared = self._segment_preparer.prepare(
+                                audio,
+                                raw_audio=raw_guide,
+                                cancel_event=cancel_event,
+                            )
+                        except TypeError:
+                            prepared = self._segment_preparer.prepare(
+                                audio, cancel_event=cancel_event
+                            )
+                    else:
+                        prepared = self._segment_preparer.prepare(
+                            audio, cancel_event=cancel_event
+                        )
+                finally:
+                    if raw_guide is not None:
+                        self._recorder.discard(raw_guide)
                 sim_val = (
                     f"{prepared.similarity:.3f}"
                     if prepared.similarity is not None
@@ -1267,9 +1295,15 @@ class VoiceSession:
                     segment_was_masked = True
                     audio = prepared.audio
             elif self._voiceprint_active and self._speaker_guard is not None:
-                check = self._speaker_guard.verify_segment(
-                    audio.samples, audio.sample_rate
-                )
+                raw_guide = self._read_raw_range(item.start_frame, item.end_frame)
+                try:
+                    verify_src = raw_guide if raw_guide is not None else audio
+                    check = self._speaker_guard.verify_segment(
+                        verify_src.samples, verify_src.sample_rate
+                    )
+                finally:
+                    if raw_guide is not None:
+                        self._recorder.discard(raw_guide)
                 sim_val = (
                     f"{check.similarity:.3f}"
                     if check.similarity is not None

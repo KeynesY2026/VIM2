@@ -18,7 +18,16 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
 )
-from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QColor,
+    QCursor,
+    QIcon,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -474,6 +483,20 @@ def wintypes_rect() -> _Rect:
     return _Rect()
 
 
+def _create_unavailable_menu_icon() -> QIcon:
+    pixmap = QPixmap(16, 16)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(185, 85, 85))
+    pen.setWidthF(1.6)
+    painter.setPen(pen)
+    painter.drawEllipse(QRectF(2.0, 2.0, 12.0, 12.0))
+    painter.drawLine(4, 12, 12, 4)
+    painter.end()
+    return QIcon(pixmap)
+
+
 class DesktopView:
     # Windows shows each tray balloon for a limited time; re-issuing the same
     # message while one is still showing only fills the notification queue.
@@ -491,11 +514,19 @@ class DesktopView:
         self._recorder: AudioRecorder | None = None
         self._microphone_selection_enabled = False
         self._busy_label: str | None = None
+        self._unavailable_icon = _create_unavailable_menu_icon()
+        self._model_availability_provider: (
+            Callable[[ModelId], str | None] | None
+        ) = None
+        self._cached_model_unavailable: dict[ModelId, str | None] = {}
         self._polish_gpu_availability_provider: (
             Callable[[], bool] | None
         ) = None
         self._polish_model_availability_provider: (
             Callable[[PolishModelId], bool] | None
+        ) = None
+        self._polish_runtime_availability_provider: (
+            Callable[[PolishDevice], bool] | None
         ) = None
         self._rendered_polish_device = DEFAULT_POLISH_DEVICE
         self._rendered_polish_model = DEFAULT_POLISH_MODEL
@@ -735,16 +766,60 @@ class DesktopView:
         self._recorder = recorder
         self.menu.aboutToShow.connect(self._refresh_microphones)
 
+    def bind_model_availability(
+        self,
+        provider: Callable[[ModelId], str | None],
+    ) -> None:
+        self._model_availability_provider = provider
+        self.menu.aboutToShow.connect(self._refresh_model_availability)
+        self._refresh_model_availability()
+
+    def _refresh_model_availability(self) -> None:
+        if self._model_availability_provider is None:
+            return
+        self._cached_model_unavailable = {
+            mid: self._model_availability_provider(mid)
+            for mid in (ModelId.CPU, ModelId.GPU)
+        }
+        self._sync_interactive_controls()
+
     def bind_polish_availability(
         self,
         provider: Callable[[], bool],
         *,
         model_provider: Callable[[PolishModelId], bool] | None = None,
+        runtime_provider: Callable[[PolishDevice], bool] | None = None,
     ) -> None:
         self._polish_gpu_availability_provider = provider
         if model_provider is not None:
             self._polish_model_availability_provider = model_provider
+        if runtime_provider is not None:
+            self._polish_runtime_availability_provider = runtime_provider
         self.menu.aboutToShow.connect(self._refresh_polish_menu)
+
+    def _apply_action_availability(
+        self,
+        action: QAction,
+        label: str,
+        *,
+        unavailable_reason: str | None,
+        enabled: bool,
+    ) -> None:
+        font = action.font()
+        if unavailable_reason:
+            action.setText(f"{label}（不可用：{unavailable_reason}）")
+            action.setIcon(self._unavailable_icon)
+            font.setStrikeOut(True)
+            action.setFont(font)
+            action.setToolTip(f"不可用：{unavailable_reason}")
+            action.setEnabled(False)
+        else:
+            action.setText(label)
+            action.setIcon(QIcon())
+            font.setStrikeOut(False)
+            action.setFont(font)
+            action.setToolTip("")
+            action.setEnabled(enabled)
 
     def _refresh_polish_menu(self) -> None:
         self.render_polish(
@@ -787,8 +862,15 @@ class DesktopView:
                 return True
             return bool(self._polish_model_availability_provider(mid))
 
+        def _has_runtime(dev: PolishDevice) -> bool:
+            if self._polish_runtime_availability_provider is None:
+                return True
+            return bool(self._polish_runtime_availability_provider(dev))
+
         has_1_7b = _has_model(PolishModelId.QWEN3_1_7B)
         has_4b = _has_model(PolishModelId.QWEN3_4B)
+        has_cpu_runtime = _has_runtime(PolishDevice.CPU)
+        has_gpu_runtime = _has_runtime(PolishDevice.GPU)
 
         spec = POLISH_MODEL_SPECS[model_id]
         if device is PolishDevice.OFF:
@@ -821,16 +903,31 @@ class DesktopView:
         )
         self.polish_off_action.setEnabled(can_switch)
 
-        self.polish_cpu_action.setText(
-            "CPU · Qwen3-1.7B" if has_1_7b else "CPU · Qwen3-1.7B（缺少模型）"
-        )
-        self.polish_cpu_action.setEnabled(can_switch and has_1_7b)
+        def _cpu_reason(has_model: bool) -> str | None:
+            if not has_cpu_runtime:
+                return "缺少 llama-server"
+            if not has_model:
+                return "缺少模型"
+            return None
 
-        if not gpu_available:
-            self.polish_gpu_action.setText("GPU · Qwen3-1.7B（未检测到 CUDA）")
-        elif not has_1_7b:
-            self.polish_gpu_action.setText("GPU · Qwen3-1.7B（缺少模型）")
-        elif (
+        def _gpu_reason(has_model: bool) -> str | None:
+            if not has_gpu_runtime:
+                return "缺少 llama-server"
+            if not gpu_available:
+                return "未检测到 CUDA"
+            if not has_model:
+                return "缺少模型"
+            return None
+
+        self._apply_action_availability(
+            self.polish_cpu_action,
+            "CPU · Qwen3-1.7B",
+            unavailable_reason=_cpu_reason(has_1_7b),
+            enabled=can_switch,
+        )
+
+        gpu_1_7b_label = "GPU · Qwen3-1.7B"
+        if (
             device is PolishDevice.GPU
             and model_id is PolishModelId.QWEN3_1_7B
             and self._rendered_polish_gpu_layers is not None
@@ -838,23 +935,23 @@ class DesktopView:
             tag = self._format_gpu_layers_tag(
                 PolishModelId.QWEN3_1_7B, self._rendered_polish_gpu_layers
             )
-            self.polish_gpu_action.setText(f"GPU · Qwen3-1.7B（{tag}）")
-        else:
-            self.polish_gpu_action.setText("GPU · Qwen3-1.7B")
-        self.polish_gpu_action.setEnabled(
-            can_switch and gpu_available and has_1_7b
+            gpu_1_7b_label = f"GPU · Qwen3-1.7B（{tag}）"
+        self._apply_action_availability(
+            self.polish_gpu_action,
+            gpu_1_7b_label,
+            unavailable_reason=_gpu_reason(has_1_7b),
+            enabled=can_switch,
         )
 
-        self.polish_cpu_4b_action.setText(
-            "CPU · Qwen3-4B" if has_4b else "CPU · Qwen3-4B（缺少模型）"
+        self._apply_action_availability(
+            self.polish_cpu_4b_action,
+            "CPU · Qwen3-4B",
+            unavailable_reason=_cpu_reason(has_4b),
+            enabled=can_switch,
         )
-        self.polish_cpu_4b_action.setEnabled(can_switch and has_4b)
 
-        if not gpu_available:
-            self.polish_gpu_4b_action.setText("GPU · Qwen3-4B（未检测到 CUDA）")
-        elif not has_4b:
-            self.polish_gpu_4b_action.setText("GPU · Qwen3-4B（缺少模型）")
-        elif (
+        gpu_4b_label = "GPU · Qwen3-4B"
+        if (
             device is PolishDevice.GPU
             and model_id is PolishModelId.QWEN3_4B
             and self._rendered_polish_gpu_layers is not None
@@ -862,11 +959,12 @@ class DesktopView:
             tag = self._format_gpu_layers_tag(
                 PolishModelId.QWEN3_4B, self._rendered_polish_gpu_layers
             )
-            self.polish_gpu_4b_action.setText(f"GPU · Qwen3-4B（{tag}）")
-        else:
-            self.polish_gpu_4b_action.setText("GPU · Qwen3-4B")
-        self.polish_gpu_4b_action.setEnabled(
-            can_switch and gpu_available and has_4b
+            gpu_4b_label = f"GPU · Qwen3-4B（{tag}）"
+        self._apply_action_availability(
+            self.polish_gpu_4b_action,
+            gpu_4b_label,
+            unavailable_reason=_gpu_reason(has_4b),
+            enabled=can_switch,
         )
 
     def show_polish_loading(
@@ -1073,8 +1171,21 @@ class DesktopView:
         can_configure = capabilities.can_switch_model and self._busy_label is None
         self.model_menu.setEnabled(can_configure)
         self.polish_menu.setEnabled(can_configure)
-        for action in (self.cpu_model_action, self.gpu_model_action):
-            action.setEnabled(can_configure)
+        for model_id, action, base_label in (
+            (ModelId.CPU, self.cpu_model_action, "CPU · Qwen3-ASR 0.6B INT8"),
+            (ModelId.GPU, self.gpu_model_action, "GPU · Fun-ASR-Nano 2512"),
+        ):
+            reason = (
+                self._cached_model_unavailable.get(model_id)
+                if model_id is not self._rendered_model
+                else None
+            )
+            self._apply_action_availability(
+                action,
+                base_label,
+                unavailable_reason=reason,
+                enabled=can_configure,
+            )
         if self._rendered_model is not None:
             self.cpu_model_action.setChecked(
                 self._rendered_model is ModelId.CPU
@@ -1086,18 +1197,6 @@ class DesktopView:
         self.public_place_menu.menuAction().setEnabled(can_configure)
         self.public_place_off_action.setEnabled(can_configure)
         self.public_place_denoise_action.setEnabled(can_configure)
-        self.public_place_voiceprint_action.setEnabled(
-            can_configure and self._rendered_speaker_available
-        )
-        can_try_separation = (
-            self._rendered_separation_available
-            or self._rendered_separation_reason == "CUDA 加载失败"
-        )
-        self.public_place_separation_action.setEnabled(
-            can_configure
-            and self._rendered_speaker_available
-            and can_try_separation
-        )
         self.debug_mode_action.setEnabled(can_configure)
         self.reload_hotwords_action.setEnabled(can_configure)
         self._microphone_selection_enabled = can_configure
@@ -1108,15 +1207,21 @@ class DesktopView:
             available=self._rendered_speaker_available,
         )
 
-    def _separation_action_label(self) -> str:
+    def _separation_action_state(
+        self, *, speaker_available: bool
+    ) -> tuple[str, str | None]:
         if not self._rendered_separation_available:
             reason = self._rendered_separation_reason or "仅 GPU 可用"
             if reason == "CUDA 加载失败":
-                return "强力分离（加载失败，点击重试）"
-            return f"强力分离（{reason}）"
+                if not speaker_available:
+                    return ("强力分离（GPU）", "缺少声纹模型")
+                return ("强力分离（加载失败，点击重试）", None)
+            return ("强力分离（GPU）", reason)
+        if not speaker_available:
+            return ("强力分离（GPU）", "缺少声纹模型")
         if self._rendered_speaker_enrolled:
-            return "强力分离（GPU）"
-        return "强力分离（GPU，需先校准）"
+            return ("强力分离（GPU）", None)
+        return ("强力分离（GPU，需先校准）", None)
 
     def render_public_place_level(
         self,
@@ -1144,14 +1249,6 @@ class DesktopView:
         )
         self.public_place_separation_action.setChecked(
             level is PublicPlaceLevel.SEPARATION
-        )
-        self.public_place_voiceprint_action.setText(
-            "声纹过滤"
-            if self._rendered_speaker_enrolled
-            else "声纹过滤（需先校准）"
-        )
-        self.public_place_separation_action.setText(
-            self._separation_action_label()
         )
         self.overlay.set_public_place_level(level)
         self._sync_interactive_controls()
@@ -1248,31 +1345,30 @@ class DesktopView:
         ready_and_idle = (
             self._rendered_state is AppState.READY and self._busy_label is None
         )
-        can_enroll = ready_and_idle and available
         can_clear = ready_and_idle and enrolled
-        if not available:
-            self.enroll_speaker_action.setText("校准声纹（缺少模型）")
-        elif enrolled:
-            self.enroll_speaker_action.setText("重新校准声纹（已校准）")
-        else:
-            self.enroll_speaker_action.setText("校准声纹")
-        self.enroll_speaker_action.setEnabled(can_enroll)
+        enroll_label = "重新校准声纹（已校准）" if enrolled else "校准声纹"
+        self._apply_action_availability(
+            self.enroll_speaker_action,
+            enroll_label,
+            unavailable_reason=None if available else "缺少声纹模型",
+            enabled=ready_and_idle,
+        )
         self.clear_speaker_action.setEnabled(can_clear)
-        self.public_place_voiceprint_action.setText(
-            "声纹过滤" if enrolled else "声纹过滤（需先校准）"
+        voiceprint_label = "声纹过滤" if enrolled else "声纹过滤（需先校准）"
+        self._apply_action_availability(
+            self.public_place_voiceprint_action,
+            voiceprint_label,
+            unavailable_reason=None if available else "缺少声纹模型",
+            enabled=ready_and_idle,
         )
-        self.public_place_separation_action.setText(
-            self._separation_action_label()
+        sep_label, sep_reason = self._separation_action_state(
+            speaker_available=available
         )
-        self.public_place_voiceprint_action.setEnabled(
-            ready_and_idle and available
-        )
-        can_try_separation = (
-            self._rendered_separation_available
-            or self._rendered_separation_reason == "CUDA 加载失败"
-        )
-        self.public_place_separation_action.setEnabled(
-            ready_and_idle and available and can_try_separation
+        self._apply_action_availability(
+            self.public_place_separation_action,
+            sep_label,
+            unavailable_reason=sep_reason,
+            enabled=ready_and_idle,
         )
 
     def show_speaker_enrollment_progress(self) -> None:

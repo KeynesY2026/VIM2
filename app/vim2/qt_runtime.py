@@ -43,6 +43,7 @@ from vim2.polish import (
     LlamaServerManager,
     LocalLlmPolisher,
     has_llama_cuda_backend,
+    resolve_llama_server_executable,
     resolve_polish_model_path,
 )
 from vim2.postprocessing import create_text_postprocessor
@@ -524,11 +525,17 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         restore_focus=foreground.restore_last_active,
     )
     view.bind_microphones(recorder)
+    view.bind_model_availability(
+        lambda mid: PreflightChecker(paths).model_unavailable_reason(mid)
+    )
     view.bind_polish_availability(
         lambda: has_llama_cuda_backend(paths),
         model_provider=lambda mid: resolve_polish_model_path(
             paths, mid
         ).is_file(),
+        runtime_provider=lambda dev: (
+            resolve_llama_server_executable(paths, dev) is not None
+        ),
     )
     view.render_public_place_level(
         initial_level,

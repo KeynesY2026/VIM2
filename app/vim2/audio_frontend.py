@@ -32,7 +32,7 @@ class PublicPlaceConfig:
     agc_target_rms: float = 0.035
     agc_max_gain: float = 15.0
     agc_attack_ms: float = 250.0
-    agc_release_ms: float = 1200.0
+    agc_release_ms: float = 30.0
     limiter_ceiling: float = 0.95
 
 
@@ -414,19 +414,31 @@ class PublicPlaceAudioProcessor:
 
             # Only lift genuinely quiet whisper utterances; keep normal/close-mic
             # speech flat at 1.0x to avoid pumping syllable valleys.
+            # Use max(env, rms) for the upper-bound check so sudden normal speech
+            # after a quiet pause is not boosted by a stale low envelope.
+            effective_level = max(env, rms)
             if (
                 is_loud
                 or env < self._adaptive_noise_floor
-                or env >= self._adaptive_activate_below
+                or effective_level >= self._adaptive_activate_below
             ):
                 target_gain = 1.0
             else:
-                desired = cfg.agc_target_rms / max(env, 1e-6)
+                desired = cfg.agc_target_rms / max(effective_level, 1e-6)
                 target_gain = min(cfg.agc_max_gain, max(1.0, desired))
 
             alpha = attack_alpha if target_gain > gain else release_alpha
             next_gain = gain + alpha * (target_gain - gain)
-            ramp = np.linspace(gain, next_gain, end - start, dtype=np.float32)
+            # Instantaneous overshoot guard prevents residual high AGC gain
+            # from clipping normal speech bursts into the soft limiter.
+            start_gain = gain
+            if rms > 1e-6 and (next_gain > 1.0 or start_gain > 1.0):
+                max_safe_gain = max(1.0, (cfg.agc_target_rms * 1.6) / rms)
+                if next_gain > max_safe_gain:
+                    next_gain = max_safe_gain
+                if start_gain > max_safe_gain:
+                    start_gain = max_safe_gain
+            ramp = np.linspace(start_gain, next_gain, end - start, dtype=np.float32)
             out[start:end] = seg * ramp
             gain = next_gain
 

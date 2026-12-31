@@ -359,6 +359,7 @@ class SpeakerGuard:
         *,
         window_seconds: float = 1.0,
         hop_seconds: float = 0.4,
+        guide_samples: np.ndarray | None = None,
     ) -> SpeakerMaskResult:
         """Mask out non-primary-speaker windows inside a longer mixed segment."""
         with self._lock:
@@ -367,6 +368,7 @@ class SpeakerGuard:
                 sample_rate,
                 window_seconds=window_seconds,
                 hop_seconds=hop_seconds,
+                guide_samples=guide_samples,
             )
 
     def _mask_non_primary_audio_locked(
@@ -376,14 +378,21 @@ class SpeakerGuard:
         *,
         window_seconds: float = 1.0,
         hop_seconds: float = 0.4,
+        guide_samples: np.ndarray | None = None,
     ) -> SpeakerMaskResult:
         pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
         if self._extractor is None or pcm.size == 0:
             return SpeakerMaskResult(pcm, True, 1.0, None, "disabled")
 
+        guide_pcm = pcm
+        if guide_samples is not None:
+            candidate_guide = np.asarray(guide_samples, dtype=np.float32).reshape(-1)
+            if candidate_guide.size == pcm.size:
+                guide_pcm = candidate_guide
+
         duration = pcm.size / max(1, sample_rate)
         if duration < 3.5:
-            check = self.verify_segment(pcm, sample_rate)
+            check = self.verify_segment(guide_pcm, sample_rate)
             if check.accepted:
                 return SpeakerMaskResult(
                     pcm, True, 1.0, check.similarity, check.source
@@ -400,7 +409,7 @@ class SpeakerGuard:
         # Ensure an anchor exists (enrolled profile or session anchor).
         ref_vec = self._enrolled_vec if self._enrolled_vec is not None else self._session_anchor
         if ref_vec is None:
-            check = self.verify_segment(pcm, sample_rate)
+            check = self.verify_segment(guide_pcm, sample_rate)
             if not check.accepted:
                 return SpeakerMaskResult(
                     np.zeros_like(pcm), False, 0.0, check.similarity, check.source
@@ -411,8 +420,8 @@ class SpeakerGuard:
         win_frames = max(1, int(sample_rate * window_seconds))
         hop_frames = max(1, int(sample_rate * hop_seconds))
 
-        starts = list(range(0, max(1, pcm.size - win_frames + 1), hop_frames))
-        last_start = max(0, pcm.size - win_frames)
+        starts = list(range(0, max(1, guide_pcm.size - win_frames + 1), hop_frames))
+        last_start = max(0, guide_pcm.size - win_frames)
         if starts[-1] != last_start:
             starts.append(last_start)
 
@@ -420,9 +429,9 @@ class SpeakerGuard:
         win_rms: list[float] = []
         win_bounds: list[tuple[int, int]] = []
         for start in starts:
-            end = min(pcm.size, start + win_frames)
+            end = min(guide_pcm.size, start + win_frames)
             win_bounds.append((start, end))
-            seg = pcm[start:end]
+            seg = guide_pcm[start:end]
             rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2)))
             win_rms.append(rms)
             if rms < 1e-4:
