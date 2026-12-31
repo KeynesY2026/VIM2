@@ -233,3 +233,149 @@ def test_parallel_load_unloads_succeeded_engine_when_peer_fails(tmp_path: Path) 
     assert preview_engine.unloaded is True
     assert rec.loaded_model is None
 
+
+class _FakeTokenTensor:
+    def __init__(self, rows: list[list[int]]) -> None:
+        self._rows = rows
+        self.ndim = 2
+        self.shape = (len(rows), len(rows[0]) if rows else 0)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return _FakeTokenRow(self._rows[key])
+        row_idx, col_slice = key
+        if isinstance(row_idx, slice):
+            return [row[col_slice] for row in self._rows[row_idx]]
+        return self._rows[row_idx][col_slice]
+
+    def new_full(self, shape: tuple[int, ...], fill_value: bool):
+        return _FakeBoolTensor([bool(fill_value)] * shape[0])
+
+    def to(self, _device):
+        return self
+
+
+class _FakeTokenRow:
+    def __init__(self, values: list[int]) -> None:
+        self._values = values
+
+    def __getitem__(self, key):
+        return _FakeTokenRow(self._values[key])
+
+    def tolist(self) -> list[int]:
+        return list(self._values)
+
+
+class _FakeBoolTensor:
+    def __init__(self, values: list[bool]) -> None:
+        self._values = values
+
+    def bool(self) -> list[bool]:
+        return list(self._values)
+
+
+def test_repetition_loop_criteria_triggers_on_loops_and_allows_normal_speech(
+    caplog,
+) -> None:
+    import logging
+
+    from vim2.funasr_engine import _RepetitionLoopCriteria
+
+    prompt = [999] * 16  # Repeated prompt tokens must be ignored
+
+    # Normal speech with varied tokens and short legitimate repetition (3x) -> no trigger
+    criteria = _RepetitionLoopCriteria(prompt_len=len(prompt))
+    normal_tokens = prompt + [10, 11, 12, 13, 14, 15, 20, 21, 20, 21, 20, 21, 30, 31]
+    assert criteria(_FakeTokenTensor([normal_tokens]), None) == [False]
+    assert criteria.triggered is False
+
+    # 1-token loop < 12 tokens -> no trigger yet
+    assert criteria(_FakeTokenTensor([prompt + [42] * 11]), None) == [False]
+    # 1-token loop == 12 tokens -> triggers
+    with caplog.at_level(logging.WARNING, logger="vim2.funasr_engine"):
+        assert criteria(_FakeTokenTensor([prompt + [42] * 12]), None) == [True]
+    assert criteria.triggered is True
+    assert criteria.unit_len == 1
+    assert criteria.repeat_count == 12
+    assert criteria.generated_tokens == 12
+    assert "unit_len=1, repeats=12, generated_tokens=12" in caplog.text
+
+    # 4-token loop repeated 6 times -> triggers
+    criteria_multi = _RepetitionLoopCriteria(prompt_len=len(prompt))
+    loop_tokens = prompt + [1, 2] + [101, 102, 103, 104] * 5
+    assert criteria_multi(_FakeTokenTensor([loop_tokens]), None) == [False]
+    loop_tokens_6 = prompt + [1, 2] + [101, 102, 103, 104] * 6
+    assert criteria_multi(_FakeTokenTensor([loop_tokens_6]), None) == [True]
+    assert criteria_multi.unit_len == 4
+    assert criteria_multi.repeat_count == 6
+
+
+def test_compute_max_new_tokens_scales_with_audio_duration() -> None:
+    from vim2.funasr_engine import _compute_max_new_tokens
+
+    assert _compute_max_new_tokens(0.0, 512) == 64
+    assert _compute_max_new_tokens(1.5, 512) == 64
+    assert _compute_max_new_tokens(6.12, 512) == 105
+    assert _compute_max_new_tokens(15.0, 512) == 212
+    assert _compute_max_new_tokens(45.0, 512) == 512
+    assert _compute_max_new_tokens(1.0, 32) == 32
+
+
+def test_funasr_gpu_engine_passes_scaled_budget_and_stopping_criteria(
+    tmp_path: Path,
+) -> None:
+    import contextlib
+    import threading
+    import numpy as np
+
+    from vim2.funasr_engine import (
+        FunAsrGpuEngine,
+        _CancelCriteria,
+        _RepetitionLoopCriteria,
+    )
+
+    captured_kwargs: dict[str, object] = {}
+
+    class _FakeProcessor:
+        def apply_chat_template(self, messages, **kwargs):
+            del messages, kwargs
+            return "prompt"
+
+        def __call__(self, **kwargs):
+            del kwargs
+            return {"input_ids": _FakeTokenTensor([[1, 2, 3, 4]])}
+
+        def batch_decode(self, ids, **kwargs):
+            del ids, kwargs
+            return ["ok"]
+
+    class _FakeModel:
+        def generate(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            return _FakeTokenTensor([[1, 2, 3, 4, 5, 6]])
+
+    fake_torch = SimpleNamespace(
+        bfloat16="bf16",
+        inference_mode=lambda: contextlib.nullcontext(),
+    )
+    engine = FunAsrGpuEngine(
+        tmp_path,
+        torch_module=fake_torch,
+        max_new_tokens=512,
+    )
+    engine._processor = _FakeProcessor()
+    engine._model = _FakeModel()
+
+    cancel_ev = threading.Event()
+    # 6.0 seconds at 16kHz -> int(6.0 * 12) + 32 = 104 tokens
+    samples = np.zeros(16_000 * 6, dtype=np.float32)
+    result = engine.transcribe_segment(samples, 16_000, cancel_event=cancel_ev)
+
+    assert result == "ok"
+    assert captured_kwargs["max_new_tokens"] == 104
+    criteria = captured_kwargs["stopping_criteria"]
+    assert isinstance(criteria, list)
+    assert any(isinstance(c, _RepetitionLoopCriteria) for c in criteria)
+    assert any(isinstance(c, _CancelCriteria) for c in criteria)
+
+

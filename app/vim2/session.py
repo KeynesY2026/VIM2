@@ -159,6 +159,7 @@ class VoiceSession:
         self._two_pass_queue: queue.Queue[SegmentRecord | None] | None = None
         self._two_pass_worker: threading.Thread | None = None
         self._two_pass_cancel = threading.Event()
+        self._final_cancel = threading.Event()
         self._two_pass_active = False
         self._two_pass_retry_pending = False
         if public_place_level is not None:
@@ -285,6 +286,7 @@ class VoiceSession:
     def start(self, *, target_window: int, model_id: ModelId) -> None:
         if self.state is not AppState.READY:
             raise RuntimeError(f"Cannot start recording while {self.state.value}")
+        self._final_cancel.clear()
         two_pass = self.uses_two_pass
         if two_pass:
             policy: DraftPreviewPolicy | None = None
@@ -360,6 +362,18 @@ class VoiceSession:
         )
         if self.state not in valid_states:
             raise RuntimeError("No recording is in progress")
+        if self._final_cancel.is_set():
+            if self._two_pass_active:
+                self._cancel_two_pass_pipeline()
+            self._recorder.cancel()
+            self._capture_sealed = False
+            if (
+                manage_state
+                and not self._shutting_down
+                and self.state is AppState.FINALIZING
+            ):
+                self._machine.transition_to(AppState.READY)
+            raise TranscriptionCancelled("Finalizing cancelled")
         if not self._capture_sealed:
             self.seal(manage_state=manage_state)
         if self._two_pass_active:
@@ -611,6 +625,21 @@ class VoiceSession:
                 self._model_id,
                 allow_tail=allow_tail,
             )
+        except TranscriptionCancelled:
+            artifact = self._pending_audio
+            self._pending_audio = None
+            self._failure_details = None
+            self._capture_sealed = False
+            self._reset_live_draft()
+            if artifact is not None:
+                self._recorder.discard(artifact)
+            if (
+                manage_state
+                and not self._shutting_down
+                and self.state is AppState.FINALIZING
+            ):
+                self._machine.transition_to(AppState.READY)
+            raise
         except RECOGNITION_ERRORS as exc:
             error_details: dict[str, object] = {
                 "type": type(exc).__name__,
@@ -641,6 +670,8 @@ class VoiceSession:
         *,
         allow_tail: bool,
     ) -> str:
+        if self._final_cancel.is_set():
+            raise TranscriptionCancelled("Finalizing cancelled")
         target_artifact = artifact
         if self._use_public_place_frontend():
             assert self._audio_processor is not None
@@ -654,7 +685,14 @@ class VoiceSession:
             )
             allow_tail = False
         if self.uses_live_draft:
-            return self._recognizer.transcribe_final(target_artifact, model_id).strip()
+            try:
+                return self._recognizer.transcribe_final(
+                    target_artifact, model_id, cancel_event=self._final_cancel
+                ).strip()
+            except TypeError:
+                return self._recognizer.transcribe_final(
+                    target_artifact, model_id
+                ).strip()
         checkpoint = self._stable_prefix.checkpoint
         if allow_tail and checkpoint is not None:
             overlap_frames = (
@@ -668,7 +706,12 @@ class VoiceSession:
                 )
                 if merged is not None:
                     return merged
-        return self._recognizer.transcribe(target_artifact, model_id).strip()
+        try:
+            return self._recognizer.transcribe(
+                target_artifact, model_id, cancel_event=self._final_cancel
+            ).strip()
+        except TypeError:
+            return self._recognizer.transcribe(target_artifact, model_id).strip()
 
     def _recognize_tail(
         self,
@@ -685,7 +728,12 @@ class VoiceSession:
         try:
             tail = self._recorder.slice_from(artifact, start_frame)
             tail_duration = tail.duration_seconds
-            text = self._recognizer.transcribe(tail, model_id).strip()
+            try:
+                text = self._recognizer.transcribe(
+                    tail, model_id, cancel_event=self._final_cancel
+                ).strip()
+            except TypeError:
+                text = self._recognizer.transcribe(tail, model_id).strip()
             merged = merge_stable_tail(checkpoint, text)
             elapsed = max(0.0, monotonic() - started_at)
             logging.getLogger(__name__).info(
@@ -697,6 +745,8 @@ class VoiceSession:
                 elapsed,
             )
             return merged
+        except TranscriptionCancelled:
+            raise
         except RECOGNITION_ERRORS as exc:
             elapsed = max(0.0, monotonic() - started_at)
             logging.getLogger(__name__).info(
@@ -725,14 +775,20 @@ class VoiceSession:
         try:
             if self._shutting_down:
                 return ""
-            if reference_text and isinstance(
+            if self._final_cancel.is_set():
+                raise TranscriptionCancelled("Finalizing cancelled")
+            if isinstance(
                 self._text_postprocessor, TextPostProcessingPipeline
             ):
                 formatted_text = self._text_postprocessor.process(
-                    text, reference_text=reference_text
+                    text,
+                    reference_text=reference_text,
+                    cancel_event=self._final_cancel,
                 )
             else:
                 formatted_text = self._text_postprocessor.process(text)
+            if self._final_cancel.is_set():
+                raise TranscriptionCancelled("Finalizing cancelled")
             if formatted_text and not self._shutting_down:
                 self._paster.paste(formatted_text, self._target_window)
             self._maybe_save_debug_recording(
@@ -832,7 +888,19 @@ class VoiceSession:
                 "Failed to save debug recording", exc_info=True
             )
 
+    def cancel_finalizing(self) -> None:
+        logging.getLogger(__name__).info(
+            "Finalizing cancellation requested by user"
+        )
+        self._final_cancel.set()
+        self._two_pass_cancel.set()
+        if self._two_pass_queue is not None:
+            self._two_pass_queue.put(None)
+
     def cancel(self) -> None:
+        if self.state is AppState.FINALIZING:
+            self.cancel_finalizing()
+            return
         self._preview_policy_approved = False
         self._reset_live_draft()
         if self._two_pass_active:
@@ -1559,6 +1627,22 @@ class VoiceSession:
             self._two_pass_worker = None
         self._two_pass_queue = None
 
+        if self._final_cancel.is_set() or self._two_pass_cancel.is_set():
+            artifact = self._recorder.stop()
+            self._recorder.discard(artifact)
+            self._capture_sealed = False
+            self._two_pass_active = False
+            self._processed_buffer.reset()
+            self._segment_store.cancel_session()
+            self._segment_store.cleanup_draft(self._two_pass_session_id)
+            if (
+                manage_state
+                and not self._shutting_down
+                and self.state is AppState.FINALIZING
+            ):
+                self._machine.transition_to(AppState.READY)
+            raise TranscriptionCancelled("Finalizing cancelled")
+
         failed = self._segment_store.failed_records()
         artifact = self._recorder.stop()
         self._capture_sealed = False
@@ -1660,9 +1744,32 @@ class VoiceSession:
                 if prepared.modified:
                     segment_audio = prepared.audio
             try:
-                text = transcribe_segment(
-                    segment_audio, self._model_id or ModelId.GPU
-                )
+                if self._final_cancel.is_set():
+                    raise TranscriptionCancelled("Finalizing cancelled")
+                try:
+                    text = transcribe_segment(
+                        segment_audio,
+                        self._model_id or ModelId.GPU,
+                        cancel_event=self._final_cancel,
+                    )
+                except TypeError:
+                    text = transcribe_segment(
+                        segment_audio, self._model_id or ModelId.GPU
+                    )
+            except TranscriptionCancelled:
+                self._two_pass_retry_pending = False
+                self._recorder.discard(artifact)
+                self._pending_audio = None
+                self._failure_details = None
+                self._segment_store.cancel_session()
+                self._segment_store.cleanup_draft(self._two_pass_session_id)
+                if (
+                    manage_state
+                    and not self._shutting_down
+                    and self.state is AppState.FINALIZING
+                ):
+                    self._machine.transition_to(AppState.READY)
+                raise
             except RECOGNITION_ERRORS as exc:
                 self._segment_store.mark_failed(rec.key, str(exc))
                 if manage_state and not self._shutting_down:

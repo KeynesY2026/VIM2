@@ -392,6 +392,7 @@ class AppController:
 
     def _finalize(self) -> None:
         self._preview_pending = False
+        self._cancel_requested = False
         if not self._seal_recording():
             return
         self._machine.transition_to(AppState.FINALIZING)
@@ -417,6 +418,7 @@ class AppController:
     def _on_finalized(self, result: object) -> None:
         del result
         self._operation_busy = False
+        self._cancel_requested = False
         if self._shutting_down or self.state is AppState.EXITING:
             return
         if self.state is AppState.FINALIZING:
@@ -431,7 +433,14 @@ class AppController:
 
     def _on_final_error(self, error: Exception) -> None:
         self._operation_busy = False
+        self._cancel_requested = False
         if self._shutting_down or self.state is AppState.EXITING:
+            return
+        if isinstance(error, TranscriptionCancelled):
+            if self.state is AppState.FINALIZING:
+                self._machine.transition_to(AppState.READY)
+            self._render()
+            self._view.hide_overlay()
             return
         if self.state is AppState.FINALIZING:
             next_state = (
@@ -461,6 +470,17 @@ class AppController:
             self._cancel_requested = True
             self._stop_requested = False
             return
+        if self.state is AppState.FINALIZING:
+            self._cancel_requested = True
+            cancel_finalizing = getattr(
+                self._session, "cancel_finalizing", None
+            )
+            if callable(cancel_finalizing):
+                cancel_finalizing()
+            else:
+                self._session.cancel()
+            self._view.hide_overlay()
+            return
         if self.state not in {AppState.RECORDING, AppState.RETRY_PENDING}:
             return
         self._view.stop_recording_timers()
@@ -475,6 +495,7 @@ class AppController:
             or self._operation_busy
         ):
             return
+        self._cancel_requested = False
         self._machine.transition_to(AppState.FINALIZING)
         self._render()
         self._operation_busy = True

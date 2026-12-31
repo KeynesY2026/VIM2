@@ -282,6 +282,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             in {
                 AppState.RECORDING,
                 AppState.LIVE_TRANSCRIBING,
+                AppState.FINALIZING,
                 AppState.RETRY_PENDING,
             }
             or bool(enrollment_active_cancel)

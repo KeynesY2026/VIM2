@@ -305,8 +305,14 @@ class QwenRecognizer:
     ) -> str:
         return self.transcribe(audio, model_id, cancel_event=cancel_event)
 
-    def transcribe_final(self, audio: AudioArtifact, model_id: ModelId) -> str:
-        return self.transcribe(audio, model_id)
+    def transcribe_final(
+        self,
+        audio: AudioArtifact,
+        model_id: ModelId,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        return self.transcribe(audio, model_id, cancel_event=cancel_event)
 
     def transcribe(
         self,

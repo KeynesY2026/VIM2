@@ -157,6 +157,7 @@ class FakeView:
         self.timers_started: list[int] = []
         self.preview_intervals: list[int] = []
         self.timers_stopped = 0
+        self.hide_count = 0
 
     def render_state(self, state: AppState, model_id: ModelId) -> None:
         self.states.append(state)
@@ -190,7 +191,7 @@ class FakeView:
         self.retry_errors.append(message)
 
     def hide_overlay(self) -> None:
-        pass
+        self.hide_count += 1
 
 
 def _controller(tmp_path: Path, responses: list[str | Exception]):
@@ -1099,6 +1100,55 @@ def test_controller_enforces_voiceprint_prerequisite_and_downgrades_to_denoise_o
     controller.set_public_place_level(PublicPlaceLevel.OFF)
     controller.clear_speaker_voice()
     assert controller.public_place_level is PublicPlaceLevel.OFF
+
+
+def test_controller_cancel_during_finalizing_returns_to_ready_without_pasting(
+    tmp_path: Path,
+) -> None:
+    from vim2.recognizer import TranscriptionCancelled
+
+    machine = StateMachine()
+
+    class CancellableRecognizer(FakeLifecycleRecognizer):
+        def transcribe(self, artifact, model_id, *, cancel_event=None):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TranscriptionCancelled("cancelled during finalizing")
+            return super().transcribe(artifact, model_id, cancel_event=cancel_event)
+
+    recognizer = CancellableRecognizer(["stale text"])
+    recorder = FakeRecorder(tmp_path)
+    paster = FakePaster()
+    view = FakeView()
+    repository = FakeSettingsRepository()
+    runner = DeferredRunner()
+    controller = AppController(
+        machine=machine,
+        settings=Settings(selected_model=ModelId.GPU),
+        settings_repository=repository,
+        recognizer=recognizer,
+        session=VoiceSession(machine, recorder, recognizer, paster),
+        view=view,
+        task_runner=runner,
+        foreground_window=lambda: 321,
+    )
+    controller.start()
+    runner.complete_next()
+    controller.toggle_recording()
+    controller.toggle_recording()
+    assert controller.state is AppState.FINALIZING
+    assert len(runner.tasks) == 1
+
+    # User presses Esc during FINALIZING
+    controller.cancel()
+    assert view.hide_count >= 1
+
+    # Worker finishes unwinding with TranscriptionCancelled
+    runner.complete_next()
+
+    assert controller.state is AppState.READY
+    assert paster.calls == []
+    assert view.errors == []
+    assert view.retry_errors == []
 
 
 def test_late_preview_completion_after_stop_does_not_overwrite_finalizing_ui(

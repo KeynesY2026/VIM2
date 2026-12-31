@@ -1730,3 +1730,43 @@ def test_recognize_tail_logs_merged_and_fallback_outcomes(
         assert session2.stop() == "第一句。完整结果。"
     assert "start_frame=608000" in caplog.text
     assert "outcome=fallback_full" in caplog.text
+
+
+def test_cancel_finalizing_aborts_polishing_and_prevents_paste(
+    tmp_path: Path,
+) -> None:
+    from vim2.postprocessing import TextPostProcessingPipeline
+    from vim2.recognizer import TranscriptionCancelled
+
+    recorder = FakeRecorder(_artifact(tmp_path))
+    paster = FakePaster()
+    machine = _ready_machine()
+
+    class CancellingPolisher:
+        def process(self, text: str) -> str:
+            return self.process_with_reference(text)
+
+        def process_with_reference(
+            self, text: str, *, reference_text: str = "", cancel_event=None
+        ) -> str:
+            del reference_text
+            session.cancel_finalizing()
+            if cancel_event is not None and cancel_event.is_set():
+                raise TranscriptionCancelled("polish cancelled")
+            return f"polished:{text}"
+
+    session = VoiceSession(
+        machine,
+        recorder,
+        FakeRecognizer(["raw text"]),
+        paster,
+        text_postprocessor=TextPostProcessingPipeline([CancellingPolisher()]),
+    )
+    session.start(target_window=7, model_id=ModelId.GPU)
+
+    with pytest.raises(TranscriptionCancelled):
+        session.stop()
+
+    assert paster.calls == []
+    assert machine.current is AppState.READY
+

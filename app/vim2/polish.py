@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 
 from vim2.paths import AppPaths
+from vim2.recognizer import TranscriptionCancelled
 
 logger = logging.getLogger(__name__)
 
@@ -1200,7 +1201,10 @@ class LocalLlmPolisher:
         *,
         reference_text: str = "",
         mode: PolishMode | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TranscriptionCancelled("Polish cancelled")
         stripped = text.strip()
         active_mode = self.mode if mode is None else mode
         if (
@@ -1239,6 +1243,8 @@ class LocalLlmPolisher:
             fallback_chunks = 0
             fallback_reasons: list[str] = []
             for chunk in chunks:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TranscriptionCancelled("Polish cancelled")
                 chunk_candidates = (
                     [(a, b) for a, b in all_candidates if a in chunk][:6]
                     if all_candidates
@@ -1253,6 +1259,8 @@ class LocalLlmPolisher:
                     timeout_seconds=timeout_seconds,
                     mode=active_mode,
                 )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TranscriptionCancelled("Polish cancelled")
                 results.append(chunk_out)
                 if fell_back:
                     fallback_chunks += 1
@@ -1317,6 +1325,8 @@ class LocalLlmPolisher:
             timeout_seconds=timeout_seconds,
             mode=active_mode,
         )
+        if cancel_event is not None and cancel_event.is_set():
+            raise TranscriptionCancelled("Polish cancelled")
         elapsed = time.monotonic() - started_at
         if fell_back:
             self._emit_outcome(

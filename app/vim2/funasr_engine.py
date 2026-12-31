@@ -21,6 +21,13 @@ def _clean_funasr_text(text: str) -> str:
     return _FUNASR_SILENCE_TOKEN_RE.sub("", text).strip()
 
 
+def _compute_max_new_tokens(
+    duration_seconds: float, max_new_tokens: int
+) -> int:
+    budget = max(64, int(max(0.0, duration_seconds) * 12) + 32)
+    return min(max_new_tokens, budget)
+
+
 class FunAsrGpuEngine:
     """Decoupled GPU Pass-2 refinement engine using Fun-ASR-Nano-2512 BF16."""
 
@@ -122,6 +129,10 @@ class FunAsrGpuEngine:
             pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
             if pcm.size == 0:
                 return ""
+            raw_duration = pcm.size / sample_rate
+            segment_max_new_tokens = _compute_max_new_tokens(
+                raw_duration, self._max_new_tokens
+            )
             # Pad brief leading/trailing silence so the decoder does not clip the final syllable.
             lead_pad = np.zeros(int(sample_rate * 0.10), dtype=np.float32)
             tail_pad = np.zeros(int(sample_rate * 0.35), dtype=np.float32)
@@ -152,10 +163,6 @@ class FunAsrGpuEngine:
                 tokenize=False,
             )
 
-            stopping_criteria = None
-            if cancel_event is not None:
-                stopping_criteria = [_CancelCriteria(cancel_event)]
-
             try:
                 with torch.inference_mode():
                     inputs = self._processor(
@@ -172,16 +179,20 @@ class FunAsrGpuEngine:
                         inputs["input_features"] = inputs["input_features"].to(
                             torch.bfloat16
                         )
+                    prompt_len = inputs["input_ids"].shape[1]
+                    stopping_criteria: list[Any] = [
+                        _RepetitionLoopCriteria(prompt_len)
+                    ]
+                    if cancel_event is not None:
+                        stopping_criteria.append(_CancelCriteria(cancel_event))
                     gen_kwargs: dict[str, Any] = {
-                        "max_new_tokens": self._max_new_tokens,
+                        "max_new_tokens": segment_max_new_tokens,
                         "do_sample": False,
+                        "stopping_criteria": stopping_criteria,
                     }
-                    if stopping_criteria is not None:
-                        gen_kwargs["stopping_criteria"] = stopping_criteria
                     gen_ids = self._model.generate(**inputs, **gen_kwargs)
                     if cancel_event is not None and cancel_event.is_set():
                         raise cancellation_error("Transcription cancelled")
-                    prompt_len = inputs["input_ids"].shape[1]
                     decoded = self._processor.batch_decode(
                         gen_ids[:, prompt_len:], skip_special_tokens=True
                     )
@@ -189,6 +200,75 @@ class FunAsrGpuEngine:
             except (RuntimeError, ValueError, MemoryError) as exc:
                 traceback.clear_frames(exc.__traceback__)
                 raise
+
+
+class _RepetitionLoopCriteria:
+    """Stop autoregressive decoding early when a consecutive token n-gram loops."""
+
+    def __init__(
+        self,
+        prompt_len: int,
+        *,
+        min_repeats: int = 6,
+        max_unit_len: int = 24,
+        min_repeated_tokens: int = 12,
+    ) -> None:
+        self._prompt_len = max(0, prompt_len)
+        self._min_repeats = max(2, min_repeats)
+        self._max_unit_len = max(1, max_unit_len)
+        self._min_repeated_tokens = max(2, min_repeated_tokens)
+        self.triggered = False
+        self.unit_len = 0
+        self.repeat_count = 0
+        self.generated_tokens = 0
+
+    def __call__(self, input_ids, scores, **kwargs):
+        del scores, kwargs
+        if input_ids is None:
+            return False
+        row = input_ids[0] if getattr(input_ids, "ndim", 2) >= 2 else input_ids
+        gen_slice = row[self._prompt_len :]
+        generated = (
+            gen_slice.tolist()
+            if hasattr(gen_slice, "tolist")
+            else list(gen_slice)
+        )
+        gen_len = len(generated)
+        triggered = False
+        if gen_len >= self._min_repeated_tokens:
+            max_unit = min(self._max_unit_len, gen_len // self._min_repeats)
+            for unit_len in range(1, max_unit + 1):
+                required_repeats = max(
+                    self._min_repeats,
+                    (self._min_repeated_tokens + unit_len - 1) // unit_len,
+                )
+                if gen_len < unit_len * required_repeats:
+                    continue
+                unit = generated[-unit_len:]
+                repeats = 1
+                pos = gen_len - unit_len
+                while (
+                    pos >= unit_len
+                    and generated[pos - unit_len : pos] == unit
+                ):
+                    repeats += 1
+                    pos -= unit_len
+                if repeats >= required_repeats:
+                    triggered = True
+                    if not self.triggered:
+                        self.triggered = True
+                        self.unit_len = unit_len
+                        self.repeat_count = repeats
+                        self.generated_tokens = gen_len
+                        logger.warning(
+                            "Fun-ASR repetition loop detected; stopping early "
+                            "(unit_len=%d, repeats=%d, generated_tokens=%d)",
+                            unit_len,
+                            repeats,
+                            gen_len,
+                        )
+                    break
+        return input_ids.new_full((input_ids.shape[0],), triggered).bool()
 
 
 class _CancelCriteria:
