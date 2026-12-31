@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import logging
 import os
@@ -142,12 +143,29 @@ class QwenRecognizer:
             num_threads=preview_threads,
             sherpa_module=self._sherpa,
         )
-        refinement_engine.load()
-        try:
-            preview_engine.load()
-        except Exception:
-            refinement_engine.unload()
-            raise
+        with ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="VIM2-Load"
+        ) as pool:
+            refinement_future = pool.submit(refinement_engine.load)
+            preview_future = pool.submit(preview_engine.load)
+            refinement_error: BaseException | None = None
+            preview_error: BaseException | None = None
+            try:
+                refinement_future.result()
+            except BaseException as exc:
+                refinement_error = exc
+            try:
+                preview_future.result()
+            except BaseException as exc:
+                preview_error = exc
+
+        if refinement_error is not None or preview_error is not None:
+            if refinement_error is None:
+                refinement_engine.unload()
+            if preview_error is None:
+                preview_engine.unload()
+            raise (refinement_error or preview_error)
+
         self._refinement_engine = refinement_engine
         self._preview_engine = preview_engine
         self._hotwords = hotwords

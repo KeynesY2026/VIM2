@@ -120,6 +120,7 @@ class VoiceSession:
         audio_processor: PublicPlaceAudioProcessor | None = None,
         speaker_guard: SpeakerGuard | None = None,
         segment_preparer: SegmentAudioPreparer | None = None,
+        defer_component_load: bool = False,
         debug_mode: bool = False,
         debug_recordings_dir: Path | None = None,
     ) -> None:
@@ -182,7 +183,8 @@ class VoiceSession:
                 else None
             )
         )
-        self._sync_public_place_level_components()
+        if not defer_component_load:
+            self._sync_public_place_level_components()
         self._debug_mode = debug_mode
         self._debug_recordings_dir = debug_recordings_dir
         self._processed_buffer = ProcessedAudioBuffer()
@@ -216,6 +218,9 @@ class VoiceSession:
         set_mode = getattr(preview_engine, "set_public_place_mode", None)
         if callable(set_mode):
             set_mode(self._public_place_mode)
+
+    def warmup_public_place_components(self) -> None:
+        self._sync_public_place_level_components()
 
     def _sync_public_place_level_components(self) -> None:
         level = self._public_place_level

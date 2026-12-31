@@ -1145,4 +1145,57 @@ def test_late_preview_completion_after_stop_does_not_overwrite_finalizing_ui(
     assert view.previews == []
 
 
+def test_controller_start_warms_public_place_components_in_parallel(
+    tmp_path: Path,
+) -> None:
+    machine = StateMachine()
+    barrier = threading.Barrier(2)
+    events: list[str] = []
+
+    class _BarrierRecognizer(FakeLifecycleRecognizer):
+        def load(self, model_id: ModelId) -> None:
+            barrier.wait(timeout=2.0)
+            events.append("model")
+            super().load(model_id)
+
+    class _DeferredAudioProcessor:
+        def __init__(self) -> None:
+            self.loaded = False
+
+        def ensure_loaded(self) -> None:
+            barrier.wait(timeout=2.0)
+            self.loaded = True
+            events.append("frontend")
+
+        def unload(self) -> None:
+            self.loaded = False
+
+    recognizer = _BarrierRecognizer()
+    audio_processor = _DeferredAudioProcessor()
+    session = VoiceSession(
+        machine,
+        FakeRecorder(tmp_path),
+        recognizer,
+        FakePaster(),
+        public_place_mode=True,
+        audio_processor=audio_processor,
+        defer_component_load=True,
+    )
+    assert audio_processor.loaded is False
+
+    controller = AppController(
+        machine=machine,
+        settings=Settings(selected_model=ModelId.CPU),
+        settings_repository=FakeSettingsRepository(),
+        recognizer=recognizer,
+        session=session,
+        view=FakeView(),
+        task_runner=ImmediateRunner(),
+        foreground_window=lambda: 123,
+    )
+    controller.start()
+
+    assert controller.state is AppState.READY
+    assert audio_processor.loaded is True
+    assert set(events) == {"model", "frontend"}
 

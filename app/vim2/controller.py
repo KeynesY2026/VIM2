@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import logging
 from pathlib import Path
@@ -200,10 +201,30 @@ class AppController:
         self._render()
         self._operation_busy = True
         self._runner.submit(
-            lambda: self._recognizer.load(self.selected_model),
+            self._load_startup_components,
             self._on_model_loaded,
             self._on_startup_error,
         )
+
+    def _load_startup_components(self) -> None:
+        warmup = getattr(self._session, "warmup_public_place_components", None)
+        if not callable(warmup):
+            self._recognizer.load(self.selected_model)
+            return
+        with ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="VIM2-Startup"
+        ) as pool:
+            warmup_future = pool.submit(warmup)
+            try:
+                self._recognizer.load(self.selected_model)
+            finally:
+                try:
+                    warmup_future.result()
+                except Exception:
+                    logger.warning(
+                        "Background public-place component warmup failed",
+                        exc_info=True,
+                    )
 
     def _on_model_loaded(self, result: object) -> None:
         del result

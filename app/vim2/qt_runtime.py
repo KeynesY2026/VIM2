@@ -299,7 +299,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
     speaker_guard = SpeakerGuard(
         model_path=paths.speaker_model_path,
         profile_store=SpeakerProfileStore(paths.speaker_profile_file),
-        lazy=initial_level in (PublicPlaceLevel.OFF, PublicPlaceLevel.DENOISE),
+        lazy=True,
     )
     # Startup self-healing: never enter VOICEPRINT without a valid enrolled
     # voiceprint; downgrade cleanly to DENOISE and persist.
@@ -326,7 +326,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         )
     audio_processor = PublicPlaceAudioProcessor(
         denoiser_model_path=paths.denoiser_model_path,
-        lazy=initial_level is PublicPlaceLevel.OFF,
+        lazy=True,
     )
     polish_server = LlamaServerManager(paths)
     polisher = LocalLlmPolisher(
@@ -458,6 +458,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         audio_processor=audio_processor,
         speaker_guard=speaker_guard,
         segment_preparer=segment_preparer,
+        defer_component_load=True,
         debug_mode=settings.debug_mode,
         debug_recordings_dir=paths.debug_recordings_dir,
     )
@@ -533,8 +534,6 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         cleaned_up = True
         shutdown_event.set()
         _cancel_current_enrollment()
-        segment_preparer.unload()
-        audio_processor.unload()
         _cleanup_desktop_runtime(
             hotkey=hotkey,
             hotword_editor=hotword_editor,
@@ -544,6 +543,8 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             foreground=foreground,
             guard=guard,
         )
+        segment_preparer.unload()
+        audio_processor.unload()
 
     app.aboutToQuit.connect(cleanup)
     _prepare_desktop_runtime(app, view, recognizer, controller)

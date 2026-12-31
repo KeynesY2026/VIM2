@@ -178,3 +178,58 @@ def test_switch_failure_restores_previous_model(tmp_path: Path) -> None:
     with pytest.raises(ModelSwitchError, match="was restored"):
         rec.switch(ModelId.GPU)
     assert rec.loaded_model is ModelId.CPU
+
+
+def test_load_runs_refinement_and_preview_engines_in_parallel(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    paths.config_dir.mkdir(parents=True)
+    barrier = threading.Barrier(2)
+
+    class _BarrierGpuEngine(_FakeGpuEngine):
+        def load(self) -> None:
+            barrier.wait(timeout=2.0)
+            super().load()
+
+    class _BarrierPreviewEngine(_FakePreviewEngine):
+        def load(self) -> None:
+            barrier.wait(timeout=2.0)
+            super().load()
+
+    gpu_engine = _BarrierGpuEngine()
+    preview_engine = _BarrierPreviewEngine()
+    sherpa = SimpleNamespace(OfflineRecognizer=_FakeSherpaOffline())
+    fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True))
+    rec = QwenRecognizer(
+        paths,
+        torch_module=fake_torch,
+        sherpa_module=sherpa,
+        gpu_engine=gpu_engine,
+        preview_engine=preview_engine,
+    )
+
+    rec.load(ModelId.GPU)
+    assert gpu_engine.loaded is True
+    assert preview_engine.loaded is True
+
+
+def test_parallel_load_unloads_succeeded_engine_when_peer_fails(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    paths.config_dir.mkdir(parents=True)
+
+    gpu_engine = _FakeGpuEngine(fail_load=True)
+    preview_engine = _FakePreviewEngine()
+    sherpa = SimpleNamespace(OfflineRecognizer=_FakeSherpaOffline())
+    fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True))
+    rec = QwenRecognizer(
+        paths,
+        torch_module=fake_torch,
+        sherpa_module=sherpa,
+        gpu_engine=gpu_engine,
+        preview_engine=preview_engine,
+    )
+
+    with pytest.raises(RuntimeError, match="GPU load failed"):
+        rec.load(ModelId.GPU)
+    assert preview_engine.unloaded is True
+    assert rec.loaded_model is None
+
