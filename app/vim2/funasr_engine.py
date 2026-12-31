@@ -28,6 +28,98 @@ def _compute_max_new_tokens(
     return min(max_new_tokens, budget)
 
 
+def _compact_segment_silence(
+    pcm: np.ndarray,
+    sample_rate: int,
+    *,
+    frame_ms: float = 20.0,
+    edge_margin_s: float = 0.15,
+    min_compress_pause_s: float = 0.40,
+    max_internal_pause_s: float = 0.30,
+    crossfade_s: float = 0.005,
+) -> np.ndarray:
+    """Trim excessive leading/trailing silence and compress long internal pauses.
+
+    Fun-ASR-Nano can prematurely emit EOS after a sentence boundary when a
+    segment carries long leading/trailing silence or long denoiser-zeroed
+    internal pauses. Compacting silence while retaining short margins and a
+    smooth crossfade prevents trailing-clause truncation without clipping quiet
+    speech.
+    """
+    if sample_rate <= 0:
+        return pcm
+    win = max(1, int(sample_rate * frame_ms / 1000.0))
+    n = pcm.size
+    if n <= win * 2:
+        return pcm
+
+    n_full = n // win
+    frames = pcm[: n_full * win].reshape(n_full, win)
+    rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    if n > n_full * win:
+        tail_rms = float(
+            np.sqrt(np.mean(pcm[n_full * win :].astype(np.float64) ** 2))
+        )
+        rms = np.append(rms, tail_rms)
+
+    peak = float(np.max(rms)) if rms.size else 0.0
+    if peak < 0.0015:
+        return pcm
+
+    # Scale with peak for quiet microphones, but cap at 0.004 so a loud plosive
+    # never masks a soft trailing whisper.
+    thr = max(0.0005, min(0.004, peak * 0.03))
+    active = np.flatnonzero(rms >= thr)
+    if active.size == 0:
+        return pcm
+
+    frame_s = win / sample_rate
+    margin_w = max(0, int(round(edge_margin_s / frame_s)))
+    first_w = max(0, int(active[0]) - margin_w)
+    last_w = min(rms.size, int(active[-1]) + 1 + margin_w)
+
+    min_w = max(1, int(round(min_compress_pause_s / frame_s)))
+    keep_w = max(1, int(round(max_internal_pause_s / frame_s)))
+    fade_n = max(0, int(sample_rate * crossfade_s))
+
+    parts: list[np.ndarray] = []
+    i = first_w
+    while i < last_w:
+        if rms[i] < thr:
+            j = i
+            while j < last_w and rms[j] < thr:
+                j += 1
+            if i > first_w and j < last_w and (j - i) >= min_w:
+                half_a = keep_w // 2
+                half_b = keep_w - half_a
+                seg_a = pcm[i * win : min(n, (i + half_a) * win)]
+                seg_b = pcm[(j - half_b) * win : min(n, j * win)]
+                if fade_n > 0 and seg_a.size >= fade_n and seg_b.size >= fade_n:
+                    w = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+                    blended = seg_a[-fade_n:] * (1.0 - w) + seg_b[:fade_n] * w
+                    parts.append(seg_a[:-fade_n])
+                    parts.append(blended)
+                    parts.append(seg_b[fade_n:])
+                else:
+                    parts.append(seg_a)
+                    parts.append(seg_b)
+            else:
+                parts.append(pcm[i * win : min(n, j * win)])
+            i = j
+        else:
+            j = i + 1
+            while j < last_w and rms[j] >= thr:
+                j += 1
+            parts.append(pcm[i * win : min(n, j * win)])
+            i = j
+
+    if not parts:
+        return pcm
+    if len(parts) == 1:
+        return parts[0]
+    return np.concatenate(parts).astype(np.float32, copy=False)
+
+
 class FunAsrGpuEngine:
     """Decoupled GPU Pass-2 refinement engine using Fun-ASR-Nano-2512 BF16."""
 
@@ -129,6 +221,7 @@ class FunAsrGpuEngine:
             pcm = np.asarray(samples, dtype=np.float32).reshape(-1)
             if pcm.size == 0:
                 return ""
+            pcm = _compact_segment_silence(pcm, sample_rate)
             raw_duration = pcm.size / sample_rate
             segment_max_new_tokens = _compute_max_new_tokens(
                 raw_duration, self._max_new_tokens

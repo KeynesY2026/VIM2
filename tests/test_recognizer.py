@@ -379,3 +379,122 @@ def test_funasr_gpu_engine_passes_scaled_budget_and_stopping_criteria(
     assert any(isinstance(c, _CancelCriteria) for c in criteria)
 
 
+def test_compact_segment_silence_trims_edges_and_compresses_long_internal_pauses() -> None:
+    import numpy as np
+
+    from vim2.funasr_engine import _compact_segment_silence
+
+    sr = 16_000
+    t_one = np.arange(sr, dtype=np.float32) / sr
+    tone_loud = (0.10 * np.sin(2.0 * np.pi * 440.0 * t_one)).astype(np.float32)
+    tone_quiet = (0.015 * np.sin(2.0 * np.pi * 440.0 * t_one)).astype(np.float32)
+    # 1.0s lead silence + 1.0s loud + 0.8s internal silence + 1.0s quiet + 1.0s trail silence = 4.8s
+    pcm = np.concatenate(
+        [
+            np.zeros(sr, dtype=np.float32),
+            tone_loud,
+            np.zeros(int(sr * 0.8), dtype=np.float32),
+            tone_quiet,
+            np.zeros(sr, dtype=np.float32),
+        ]
+    )
+
+    compacted = _compact_segment_silence(pcm, sr)
+    # Expected: 0.15s lead + 1.0s loud + 0.30s pause + 1.0s quiet + 0.15s trail = 2.60s
+    assert 2.55 <= compacted.size / sr <= 2.65
+    # Both loud opening burst and quiet trailing burst must remain intact.
+    assert float(np.max(np.abs(compacted[: int(sr * 1.2)]))) >= 0.09
+    assert float(np.max(np.abs(compacted[-int(sr * 1.2) :]))) >= 0.014
+
+
+def test_compact_segment_silence_preserves_short_pauses_pure_silence_and_whispers() -> None:
+    import numpy as np
+
+    from vim2.funasr_engine import _compact_segment_silence
+
+    sr = 16_000
+    # 1. Pure silence is returned unchanged.
+    zeros = np.zeros(sr * 2, dtype=np.float32)
+    assert _compact_segment_silence(zeros, sr).size == zeros.size
+
+    # 2. Short internal pause (0.24s < 0.40s) is not compressed.
+    t_half = np.arange(sr // 2, dtype=np.float32) / sr
+    burst = (0.05 * np.sin(2.0 * np.pi * 300.0 * t_half)).astype(np.float32)
+    short_gap_pcm = np.concatenate(
+        [burst, np.zeros(int(sr * 0.24), dtype=np.float32), burst]
+    )
+    assert _compact_segment_silence(short_gap_pcm, sr).size == short_gap_pcm.size
+
+    # 3. A loud plosive (0.5) must not mask a quiet trailing whisper (0.01).
+    plosive = (0.50 * np.sin(2.0 * np.pi * 300.0 * t_half)).astype(np.float32)
+    whisper = (0.01 * np.sin(2.0 * np.pi * 300.0 * t_half)).astype(np.float32)
+    mixed = np.concatenate(
+        [
+            np.zeros(int(sr * 0.8), dtype=np.float32),
+            plosive,
+            np.zeros(int(sr * 0.7), dtype=np.float32),
+            whisper,
+            np.zeros(int(sr * 0.8), dtype=np.float32),
+        ]
+    )
+    out = _compact_segment_silence(mixed, sr)
+    assert 1.55 <= out.size / sr <= 1.65
+    assert float(np.max(np.abs(out[-int(sr * 0.7) :]))) >= 0.009
+
+
+def test_funasr_gpu_engine_compacts_silence_before_processor(
+    tmp_path: Path,
+) -> None:
+    import contextlib
+    import numpy as np
+
+    from vim2.funasr_engine import FunAsrGpuEngine
+
+    captured_audio_len: list[int] = []
+
+    class _FakeProcessor:
+        def apply_chat_template(self, messages, **kwargs):
+            del messages, kwargs
+            return "prompt"
+
+        def __call__(self, **kwargs):
+            captured_audio_len.append(len(kwargs["audio"]))
+            return {"input_ids": _FakeTokenTensor([[1, 2, 3, 4]])}
+
+        def batch_decode(self, ids, **kwargs):
+            del ids, kwargs
+            return ["ok"]
+
+    class _FakeModel:
+        def generate(self, **kwargs):
+            del kwargs
+            return _FakeTokenTensor([[1, 2, 3, 4, 5]])
+
+    fake_torch = SimpleNamespace(
+        bfloat16="bf16",
+        inference_mode=lambda: contextlib.nullcontext(),
+    )
+    engine = FunAsrGpuEngine(tmp_path, torch_module=fake_torch)
+    engine._processor = _FakeProcessor()
+    engine._model = _FakeModel()
+
+    sr = 16_000
+    t_seg = np.arange(int(sr * 0.6), dtype=np.float32) / sr
+    tone = (0.08 * np.sin(2.0 * np.pi * 440.0 * t_seg)).astype(np.float32)
+    # 1.2s lead + 0.6s tone + 0.9s gap + 0.6s tone + 1.2s trail = 4.5s
+    samples = np.concatenate(
+        [
+            np.zeros(int(sr * 1.2), dtype=np.float32),
+            tone,
+            np.zeros(int(sr * 0.9), dtype=np.float32),
+            tone,
+            np.zeros(int(sr * 1.2), dtype=np.float32),
+        ]
+    )
+    assert engine.transcribe_segment(samples, sr) == "ok"
+    assert len(captured_audio_len) == 1
+    # Compacted audio (~1.80s) + 0.45s lead/tail pad = ~2.25s (well below 4.95s uncompacted)
+    assert 2.15 <= captured_audio_len[0] / sr <= 2.35
+
+
+
