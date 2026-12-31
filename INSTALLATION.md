@@ -6,14 +6,28 @@
 
 ## 1. 选择模型
 
-第一次只需安装一个模型：
+第一次使用需准备**一个主识别模型（二选一）**和**一组共享基础组件（推荐必装）**。VIM2 启动时不会自动下载模型，目录名称和层级必须与下表及第 6 节一致。
+
+### 主识别模型（二选一，必装）
 
 | 模型 | 需要 NVIDIA 显卡 | 放置目录 | 建议 |
 |---|---|---|---|
 | Qwen3-ASR 0.6B INT8 (CPU) | 否 | `.models\sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25` | 无 NVIDIA 显卡 |
 | Fun-ASR-Nano 2512 (GPU) | 是（4GB+） | `.models\Fun-ASR-Nano-2512-hf` | 推荐，响应更快、中英混说质量高 |
 
-两种模式共用可选的实时流式预览模型（`.models\streaming-preview-zh-en`）、Silero VAD（`.models\silero_vad.onnx`）、公共场所模式神经降噪模型（`.models\gtcrn_simple.onnx`，约 523 KB，缺失时自动降级为纯 DSP 处理），并可选配本地文字润色小模型（`.models\llm-polish\`，CPU 与 GPU 共用同一份 GGUF 文件）。VIM2 启动时不会自动下载模型，目录名称和层级必须与上表及第 6 节一致。
+### 共享基础组件（CPU / GPU 通用，推荐必装）
+
+| 组件 | 放置位置 | 大小 | 作用 |
+|---|---|---|---|
+| 实时流式预览模型（480ms INT8） | `.models\streaming-preview-zh-en\` | 约 161 MiB | 录音时在悬浮条“边说边出”实时预览文字 |
+| Silero VAD | `.models\silero_vad.onnx` | 约 0.6 MiB | 精准语音活动检测与停顿断句 |
+
+> **强烈建议安装上述两项共享基础组件**：缺失它们虽然仍可启动，但录音时完全没有实时预览，必须等整段说完停顿并经过 Pass-2 离线精修后才出字，体感会明显变慢。仅在极简部署或离线受限时可跳过。
+
+### 按需选配组件（可选，CPU / GPU 共用）
+
+- **本地文字润色小模型**（`.models\llm-polish\`，CPU 与 GPU 共用同一份 GGUF 文件）：识别定稿后自动纠错、去口癖并整理排版。
+- **公共场所模式降噪与声纹模型**（`.models\gtcrn_simple.onnx` 约 523 KB、`.models\3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` 约 27 MB）：嘈杂环境压制底噪与过滤旁人插话，缺失时自动平滑降级。
 
 ## 2. 安装 Python 3.13 x64
 
@@ -100,9 +114,34 @@ GPU 模式必须显示 `CUDA: True`。如果显示 `False`，请确认使用 NVI
 New-Item -ItemType Directory -Force .\.models | Out-Null
 ```
 
-只执行所选模型对应的小节。
+请按以下顺序操作：
+1. **先执行 6.1（推荐必装）**：安装 CPU / GPU 共用的实时流式预览模型与 Silero VAD。
+2. **再从 6.2（CPU）或 6.3（GPU）二选一**：安装你的主识别模型。
+3. **最后按需选配 6.4、6.5**：本地文字润色、公共场所降噪与声纹过滤。
 
-### A. 默认 0.6B INT8 CPU 模型
+### 6.1 共享基础组件：实时流式预览与 Silero VAD（推荐必装，CPU / GPU 通用）
+
+无论使用 CPU 模式还是 GPU 模式，都**推荐先安装**以下两项轻量组件（总计约 162 MiB，纯 CPU 运行，复用已安装的 `sherpa-onnx`，无需额外 Python 依赖）：
+
+1. **CPU 实时流式预览模型**：[X-ASR-zh-en 480ms INT8](https://huggingface.co/lorneluo/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05)（约 161 MiB）→ `.models\streaming-preview-zh-en\`（包含 `encoder.int8.onnx`、`decoder.onnx`、`joiner.int8.onnx`、`tokens.txt`）
+2. **Silero VAD**：`silero_vad.onnx`（约 0.6 MiB）→ `.models\silero_vad.onnx`
+
+> 缺失这两项会导致录音时完全没有边说边出的实时预览，只能等整段说完停顿并等待 Pass-2 离线精修后才出字，体感极慢。仅在极简部署或离线受限时可跳过本小节。
+
+以下下载命令直接使用 Windows 10/11 自带的 `curl.exe`，**纯 CPU 环境无需额外安装 `huggingface_hub`**，CPU 与 GPU 用户均可直接执行：
+
+```powershell
+New-Item -ItemType Directory -Force .\.models\streaming-preview-zh-en | Out-Null
+curl.exe -fSL -o .\.models\streaming-preview-zh-en\encoder.int8.onnx "https://huggingface.co/lorneluo/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05/resolve/main/encoder.int8.onnx"
+curl.exe -fSL -o .\.models\streaming-preview-zh-en\decoder.onnx "https://huggingface.co/lorneluo/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05/resolve/main/decoder.onnx"
+curl.exe -fSL -o .\.models\streaming-preview-zh-en\joiner.int8.onnx "https://huggingface.co/lorneluo/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05/resolve/main/joiner.int8.onnx"
+curl.exe -fSL -o .\.models\streaming-preview-zh-en\tokens.txt "https://huggingface.co/lorneluo/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05/resolve/main/tokens.txt"
+curl.exe -fSL -o .\.models\silero_vad.onnx "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+```
+
+（如果你已安装 GPU 依赖或手动安装了 `huggingface_hub`，也可以用 `python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='lorneluo/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05', local_dir=r'.models\streaming-preview-zh-en')"` 替代前四条 `curl.exe` 命令。）
+
+### 6.2 主模型 A：Qwen3-ASR 0.6B INT8（CPU 模式，二选一）
 
 这是第三方转换的 ONNX INT8 模型，并非 Qwen 官方预量化 checkpoint。来源：[zengshuishui/Qwen3-ASR-onnx](https://modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/files)。
 
@@ -118,17 +157,12 @@ New-Item -ItemType Directory -Force .\.models\sherpa-onnx-qwen3-asr-0.6B-int8-20
 5. 将三个文件放入上述模型目录的 `tokenizer\` 文件夹。
 6. 默认配置已经选择该模型（`"selected_model": "qwen3-asr-0.6b-int8-cpu"`），无需修改 `config\settings.json`。
 
-### B. Fun-ASR-Nano 2512 GPU 模型与共享流式组件
+### 6.3 主模型 B：Fun-ASR-Nano 2512（GPU 模式，二选一）
 
-需要放置三组本地模型（总计约 1.73 GiB）：
-1. **GPU 精修主模型**：[FunAudioLLM/Fun-ASR-Nano-2512-hf](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512-hf) → `.models\Fun-ASR-Nano-2512-hf\`
-2. **CPU 流式预览模型**：[X-ASR-zh-en 480ms INT8](https://huggingface.co/lorneluo/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05) → `.models\streaming-preview-zh-en\`
-3. **Silero VAD**：`silero_vad.onnx`（~0.6 MiB）→ `.models\silero_vad.onnx`
+请确认已先完成 **6.1 共享基础组件**。随后下载 GPU 精修主模型 [FunAudioLLM/Fun-ASR-Nano-2512-hf](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512-hf)（约 1.57 GiB）到 `.models\Fun-ASR-Nano-2512-hf\`（GPU 依赖 `requirements-gpu-cu128.lock` 已包含 `huggingface_hub`）：
 
 ```powershell
 python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='FunAudioLLM/Fun-ASR-Nano-2512-hf', local_dir=r'.models\Fun-ASR-Nano-2512-hf')"
-python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='lorneluo/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05', local_dir=r'.models\streaming-preview-zh-en')"
-python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx', r'.models\silero_vad.onnx')"
 ```
 
 要首次启动就使用它，将 `config\settings.json`（或 `~/.vim2/settings.local.json`）中的模型改为：
@@ -141,7 +175,7 @@ python -c "import urllib.request; urllib.request.urlretrieve('https://github.com
 
 也可以启动后从托盘的“识别模型”菜单切换。
 
-### C. 本地大模型文字润色（可选，CPU / GPU 共用同一份模型）
+### 6.4 本地大模型文字润色（可选，CPU / GPU 共用同一份模型）
 
 如果需要在语音识别定稿后进一步修正同音错别字、去除口癖，并将多要点口述内容整理为分段或编号列表，可以放置本地 `llama-server` 和 Qwen3 GGUF 小模型（不安装也不影响语音识别启动）。
 
@@ -166,7 +200,7 @@ curl.exe -fL -o .\.models\llm-polish\Qwen3-4B-Instruct-2507-Q4_K_M.gguf "https:/
    - 启动 VIM2 后，右键托盘图标 → **“文字润色”**，可直接在 `关闭 / CPU / GPU` 之间即时切换，仅在后台重启 `llama-server`，无需重启 VIM2。
    - 也可以在 `config\settings.json`（或 `~/.vim2/settings.local.json`）中预设 `polish_device`（`off` / `cpu` / `gpu`）、`polish_model`（`qwen3-1.7b-q4`）和 `polish_timeout_ms`（默认 `10000`，已有配置不自动改写）。
 
-### D. 公共场所模式（Whisper Mode）降噪与主讲人声纹模型（可选，CPU / GPU 共用）
+### 6.5 公共场所模式（Whisper Mode）降噪与主讲人声纹模型（可选，CPU / GPU 共用）
 
 在咖啡馆、办公室等背景杂音较多或停顿期间有旁人插话的环境下，可在托盘菜单开启 **“公共场所模式（轻声优先）”**，并可配合以下两个可选轻量模型（缺失时自动平滑降级，不影响启动或录音）：
 
@@ -182,7 +216,7 @@ curl.exe -fSL -o .\.models\3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx "h
 
 ## 7. 检查安装
 
-确保配置中选择的模型已经下载，然后执行：
+确保配置中选择的主识别模型已经下载，然后执行：
 
 ```powershell
 $env:PYTHONPATH = "$PWD\app"
@@ -190,6 +224,18 @@ python -m vim2 --check
 ```
 
 成功时显示 `VIM2 preflight check passed.`。失败时会列出缺少的依赖或模型文件，按提示修复后重新检查。
+
+> **同时确认共享基础组件已就位**：`--check` 仅校验主识别模型与 Python 运行依赖，即使缺少实时流式预览模型和 Silero VAD 也会显示通过。请再执行以下命令确认 6.1 的 5 个文件全部输出 `True`：
+
+```powershell
+@(
+  ".\.models\streaming-preview-zh-en\encoder.int8.onnx",
+  ".\.models\streaming-preview-zh-en\decoder.onnx",
+  ".\.models\streaming-preview-zh-en\joiner.int8.onnx",
+  ".\.models\streaming-preview-zh-en\tokens.txt",
+  ".\.models\silero_vad.onnx"
+) | ForEach-Object { "{0} : {1}" -f (Test-Path $_), $_ }
+```
 
 ## 8. 首次启动
 
@@ -208,5 +254,6 @@ python -m vim2 --check
 - **CUDA unavailable：** 执行 `nvidia-smi` 和 `python -c "import torch; print(torch.cuda.is_available())"`，更新驱动并重启；无 NVIDIA 显卡请改用 CPU 模型。
 - **Hugging Face 下载失败：** 重新运行同一命令会复用已完成文件。也可在另一台联网电脑下载完整模型目录后复制到 `.models`。
 - **CPU 模型仍报 GPU 错误：** 确认配置中的 `selected_model` 是 `qwen3-asr-0.6b-int8-cpu`。
-- **文字润色菜单中 GPU 灰显或提示缺少模型：** 确认 `runtime\llama\llama-server.exe` 及 `ggml-cuda.dll` 等 DLL 已放入 `runtime\llama\`，且 `.models\llm-polish\` 下存在对应的 `.gguf` 文件（见第 6 节 C）。润色服务不可用或超时时会自动静默回退至原始语音识别结果，不会丢失已说出的文字。
+- **录音时没有实时预览 / 说完等很久才出字：** 检查 `.models\streaming-preview-zh-en\` 下是否完整放入 `encoder.int8.onnx`、`decoder.onnx`、`joiner.int8.onnx`、`tokens.txt`，以及 `.models\silero_vad.onnx` 是否存在（按 6.1 下载）。缺少这两项时系统不会边说边出实时预览，只能等整段说完停顿并经过 Pass-2 离线精修后才一次性出字；也可以打开 `runtime\vim2.log`，确认日志中出现 `Pass-1 streaming preview loaded` 与 `Pass-1 Silero VAD loaded`。
+- **文字润色菜单中 GPU 灰显或提示缺少模型：** 确认 `runtime\llama\llama-server.exe` 及 `ggml-cuda.dll` 等 DLL 已放入 `runtime\llama\`，且 `.models\llm-polish\` 下存在对应的 `.gguf` 文件（见 6.4）。润色服务不可用或超时时会自动静默回退至原始语音识别结果，不会丢失已说出的文字。
 - **录音没有声音：** 右键 VIM2 托盘图标，在“麦克风”菜单查看当前输入，可临时选择其他麦克风或恢复“跟随 Windows 默认”。也可以在 Windows 的 **设置 > 系统 > 声音 > 输入** 中更改默认麦克风，下一次录音生效。请同时允许桌面应用访问麦克风。
