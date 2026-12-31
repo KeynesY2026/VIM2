@@ -9,11 +9,13 @@ from pathlib import Path
 from vim2.models import ModelId
 from vim2.polish import (
     DEFAULT_POLISH_DEVICE,
+    DEFAULT_POLISH_MODE,
     DEFAULT_POLISH_MODEL,
     DEFAULT_POLISH_TIMEOUT_MS,
     MAX_POLISH_TIMEOUT_MS,
     MIN_POLISH_TIMEOUT_MS,
     PolishDevice,
+    PolishMode,
     PolishModelId,
 )
 
@@ -56,6 +58,7 @@ class Settings:
     normalize_numbers: bool = True
     polish_device: PolishDevice = DEFAULT_POLISH_DEVICE
     polish_model: PolishModelId = DEFAULT_POLISH_MODEL
+    polish_mode: PolishMode = DEFAULT_POLISH_MODE
     polish_timeout_ms: int = DEFAULT_POLISH_TIMEOUT_MS
     public_place_mode: bool = False
     public_place_level: PublicPlaceLevel = PublicPlaceLevel.OFF
@@ -212,6 +215,14 @@ class SettingsRepository:
                     f"Invalid polish_model: {raw_polish_model!r}"
                 ) from exc
 
+        raw_polish_mode = values.get("polish_mode", DEFAULT_POLISH_MODE)
+        try:
+            polish_mode = PolishMode(raw_polish_mode)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid polish_mode: {raw_polish_mode!r}"
+            ) from exc
+
         polish_timeout_ms = values.get(
             "polish_timeout_ms", DEFAULT_POLISH_TIMEOUT_MS
         )
@@ -243,6 +254,7 @@ class SettingsRepository:
             normalize_numbers=normalize_numbers,
             polish_device=polish_device,
             polish_model=polish_model,
+            polish_mode=polish_mode,
             polish_timeout_ms=polish_timeout_ms,
             public_place_mode=public_place_mode,
             public_place_level=public_place_level,
@@ -258,6 +270,7 @@ class SettingsRepository:
         settings_values["selected_model"] = settings.selected_model.value
         settings_values["polish_device"] = settings.polish_device.value
         settings_values["polish_model"] = settings.polish_model.value
+        settings_values["polish_mode"] = settings.polish_mode.value
         if settings.public_place_level is not PublicPlaceLevel.OFF:
             settings_values["public_place_level"] = (
                 settings.public_place_level.value
@@ -288,6 +301,9 @@ class SettingsRepository:
                 "polish_model": polish_model.value,
             }
         )
+
+    def save_polish_mode(self, polish_mode: PolishMode) -> None:
+        self._update_settings({"polish_mode": polish_mode.value})
 
     def save_public_place_mode(self, enabled: bool) -> None:
         level = (

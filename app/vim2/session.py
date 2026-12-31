@@ -22,6 +22,7 @@ from vim2.diagnostics import (
     write_failure_case,
 )
 from vim2.draft import GpuGenerationLimitError
+from vim2.hallucination import suppress_repetition_hallucinations
 from vim2.models import ModelId
 from vim2.postprocessing import (
     TextPostProcessor,
@@ -1349,6 +1350,7 @@ class VoiceSession:
                     )
                     text = item.preview_text.strip()
 
+            text = suppress_repetition_hallucinations(text).text
             logging.getLogger(__name__).info(
                 "Two-pass segment refined: id=%d dur=%.2fs refine=%.2fs chars=%d%s",
                 item.key.segment_id,
@@ -1666,6 +1668,7 @@ class VoiceSession:
                 if manage_state and not self._shutting_down:
                     self._machine.transition_to(AppState.RETRY_PENDING)
                 raise FinalRecognitionError(str(exc)) from exc
+            text = suppress_repetition_hallucinations(text).text
             rec.status = rec.status.__class__.REFINING
             self._segment_store.mark_finalized(rec.key, text)
 

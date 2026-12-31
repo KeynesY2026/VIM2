@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Protocol
 
+from vim2.hallucination import RepetitionHallucinationSuppressor
 from vim2.transcript import format_mixed_language_spacing
 
 
@@ -28,8 +29,11 @@ def create_text_postprocessor(
     *,
     normalize_numbers: bool,
     polisher: TextPostProcessor | None = None,
+    suppress_hallucinations: bool = True,
 ) -> TextPostProcessingPipeline:
     processors: list[TextPostProcessor] = []
+    if suppress_hallucinations:
+        processors.append(RepetitionHallucinationSuppressor())
     if polisher is not None:
         processors.append(polisher)
     if normalize_numbers:

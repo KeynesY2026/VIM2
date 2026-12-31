@@ -20,6 +20,12 @@ class AppPaths:
     def polish_prompt_file(self) -> Path:
         return self.config_dir / "polish_prompt.txt"
 
+    def polish_prompt_file_for_mode(self, mode: str) -> Path:
+        if mode == "faithful":
+            mode_file = self.config_dir / "polish_prompt_faithful.txt"
+            return mode_file if mode_file.is_file() else self.polish_prompt_file
+        return self.config_dir / f"polish_prompt_{mode}.txt"
+
     @property
     def polish_models_dir(self) -> Path:
         return self.models_dir / "llm-polish"

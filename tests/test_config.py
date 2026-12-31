@@ -67,9 +67,31 @@ def test_settings_round_trip_in_portable_config_directory(tmp_path: Path) -> Non
         "normalize_numbers": False,
         "polish_device": "off",
         "polish_model": "qwen3-1.7b-q4",
+        "polish_mode": "faithful",
         "polish_timeout_ms": 10000,
         "public_place_mode": False,
     }
+
+
+def test_polish_mode_load_save_and_validation(tmp_path: Path) -> None:
+    from vim2.polish import PolishMode
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    repo = SettingsRepository(config_dir)
+    assert repo.load().polish_mode is PolishMode.FAITHFUL
+
+    repo.save_polish_mode(PolishMode.AI_PROMPT)
+    assert repo.load().polish_mode is PolishMode.AI_PROMPT
+
+    repo.save_polish_mode(PolishMode.READABLE)
+    assert repo.load().polish_mode is PolishMode.READABLE
+
+    (config_dir / "settings.json").write_text(
+        json.dumps({"polish_mode": "invalid_mode"}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Invalid polish_mode"):
+        repo.load()
 
 
 def test_save_selected_model_does_not_add_default_settings(tmp_path: Path) -> None:

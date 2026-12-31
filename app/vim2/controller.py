@@ -13,6 +13,7 @@ from vim2.models import MODEL_SPECS, ModelId
 from vim2.paths import AppPaths
 from vim2.polish import (
     PolishDevice,
+    PolishMode,
     PolishModelId,
 )
 from vim2.preflight import PreflightChecker, PreflightResult
@@ -112,6 +113,7 @@ class AppController:
         open_hotwords_file: Callable[[], bool] = lambda: False,
         preflight_check: Callable[[ModelId], PreflightResult] | None = None,
         polish_server: PolishServerLifecycle | None = None,
+        on_polish_mode_changed: Callable[[PolishMode], None] | None = None,
         enroll_speaker: Callable[[], object] | None = None,
         clear_speaker: Callable[[], None] | None = None,
         speaker_status_provider: Callable[[], tuple[bool, bool]] | None = None,
@@ -129,6 +131,7 @@ class AppController:
         self._restart_application = restart_application
         self._open_hotwords_file = open_hotwords_file
         self._polish_server = polish_server
+        self._on_polish_mode_changed = on_polish_mode_changed
         self._enroll_speaker = enroll_speaker
         self._clear_speaker = clear_speaker
         self._speaker_status_provider = speaker_status_provider
@@ -175,6 +178,10 @@ class AppController:
     @property
     def polish_model(self) -> PolishModelId:
         return self._settings.polish_model
+
+    @property
+    def polish_mode(self) -> PolishMode:
+        return self._settings.polish_mode
 
     @property
     def public_place_mode(self) -> bool:
@@ -827,6 +834,25 @@ class AppController:
             self._view.show_error(f"切换文字润色失败：{error}")
         self._reload_pending_hotwords()
 
+    def set_polish_mode(self, mode: PolishMode) -> None:
+        if (
+            self._shutting_down
+            or self.state is not AppState.READY
+            or self._operation_busy
+        ):
+            self._render_polish()
+            return
+        if mode is self.polish_mode:
+            self._render_polish()
+            return
+        self._settings = replace(self._settings, polish_mode=mode)
+        if self._on_polish_mode_changed is not None:
+            self._on_polish_mode_changed(mode)
+        save_fn = getattr(self._settings_repository, "save_polish_mode", None)
+        if save_fn is not None:
+            save_fn(mode)
+        self._render_polish()
+
     def _save_polish_settings(self) -> None:
         save_fn = getattr(
             self._settings_repository, "save_polish_settings", None
@@ -847,9 +873,17 @@ class AppController:
                     self.polish_device,
                     self.polish_model,
                     gpu_layers=gpu_layers,
+                    mode=self.polish_mode,
                 )
             except TypeError:
-                render_fn(self.polish_device, self.polish_model)
+                try:
+                    render_fn(
+                        self.polish_device,
+                        self.polish_model,
+                        gpu_layers=gpu_layers,
+                    )
+                except TypeError:
+                    render_fn(self.polish_device, self.polish_model)
 
     def set_public_place_mode(self, enabled: bool) -> None:
         self.set_public_place_level(

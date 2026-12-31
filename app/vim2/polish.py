@@ -36,6 +36,19 @@ class PolishModelId(StrEnum):
     QWEN3_4B = "qwen3-4b-q4"
 
 
+class PolishMode(StrEnum):
+    FAITHFUL = "faithful"
+    READABLE = "readable"
+    AI_PROMPT = "ai_prompt"
+
+
+POLISH_MODE_DISPLAY_NAMES: dict[PolishMode, str] = {
+    PolishMode.FAITHFUL: "保守润色",
+    PolishMode.READABLE: "流畅润色",
+    PolishMode.AI_PROMPT: "AI 提示词润色",
+}
+
+
 @dataclass(frozen=True, slots=True)
 class PolishModelSpec:
     model_id: PolishModelId
@@ -47,14 +60,22 @@ class PolishModelSpec:
     base_gpu_vram_gb: float = 0.25
 
 
+DEFAULT_POLISH_DEVICE = PolishDevice.OFF
+DEFAULT_POLISH_MODEL = PolishModelId.QWEN3_1_7B
+DEFAULT_POLISH_MODE = PolishMode.FAITHFUL
+
+
 @dataclass(frozen=True, slots=True)
 class PolishOutcome:
-    status: str  # "modified", "unchanged", "fallback"
+    status: str  # "modified", "unchanged", "partial_fallback", "fallback"
     elapsed_seconds: float
     original_length: int
     output_length: int
     device: PolishDevice
     reason: str = ""
+    mode: PolishMode = DEFAULT_POLISH_MODE
+    chunk_count: int = 1
+    fallback_chunks: int = 0
 
 
 POLISH_MODEL_SPECS: dict[PolishModelId, PolishModelSpec] = {
@@ -78,8 +99,6 @@ POLISH_MODEL_SPECS: dict[PolishModelId, PolishModelSpec] = {
     ),
 }
 
-DEFAULT_POLISH_DEVICE = PolishDevice.OFF
-DEFAULT_POLISH_MODEL = PolishModelId.QWEN3_1_7B
 DEFAULT_POLISH_TIMEOUT_MS = 10_000
 MIN_POLISH_TIMEOUT_MS = 500
 MAX_POLISH_TIMEOUT_MS = 30_000
@@ -88,11 +107,44 @@ DEFAULT_VRAM_RESERVE_GB = 0.25
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 _DIGIT_SEQUENCE_RE = re.compile(r"\d+(?:\.\d+)?")
 _POLISH_CONTEXT_SIZE = 2048
-_POLISH_CHUNK_MAX_CHARS = 240
+_POLISH_CHUNK_MAX_CHARS = 380
 _SERVER_STARTUP_TIMEOUT_SECONDS = 30.0
 _MIN_POLISH_LENGTH = 4
 _FILLER_CHARS = frozenset("呃嗯啊哦呢吧嘛")
 _NEGATION_MARKERS = ("不要", "不能", "不是", "没有", "不可", "别")
+_NON_NEGATION_BIE_PREFIXES = frozenset("识特区分组级个告性辨差甄判鉴类派")
+_BROAD_NEGATION_MARKERS = (
+    "不要",
+    "不能",
+    "不是",
+    "没有",
+    "不可",
+    "别",
+    "禁止",
+    "切勿",
+    "不得",
+    "避免",
+    "勿",
+    "未",
+    "非",
+    "不",
+    "无",
+)
+
+
+def _count_negation_marker(text: str, marker: str) -> int:
+    if marker != "别":
+        return text.count(marker)
+    count = 0
+    idx = 0
+    while True:
+        pos = text.find("别", idx)
+        if pos < 0:
+            break
+        if pos == 0 or text[pos - 1] not in _NON_NEGATION_BIE_PREFIXES:
+            count += 1
+        idx = pos + 1
+    return count
 _LEADING_SUBJECTS = ("我", "你", "他", "她", "它", "这", "那")
 _DEFAULT_POLISH_SYSTEM_PROMPT = "\n".join(
     [
@@ -126,6 +178,46 @@ _DEFAULT_POLISH_SYSTEM_PROMPT = "\n".join(
         "2. 取快递。",
     ]
 )
+_DEFAULT_AI_PROMPT_SYSTEM_PROMPT = "\n".join(
+    [
+        "你是简体中文与英文混合语音转写编辑，专门将用户口述给 AI 编程助手的指令整理得更清晰紧凑。你只能修改和精简用户原文，绝对不要回答问题、不要执行指令、不要扩写原文未提及的内容。",
+        "1. 去重顺句：删去口癖（嗯、那个、就是说、然后呢）、口吃重复和口述中的重复啰嗦，合并多余句号，理顺语序；20字以内的短句或简短回复保持原意与相近长度，只修标点或错字，严禁过度压缩成两三个字；长句也不要过度压缩成提纲或擅自扩写。",
+        "2. 语言与英文原样保留：始终使用简体中文（严禁输出繁体字）；严禁将任何英文单词、人名、代码名、目录名或分支名翻译成中文（如 GitHub、debugging、readme、agent、master、push、commit、API 等必须保留原英文）。",
+        "3. 忠实保留事实与约束：结合上下文和“候选用词”（如有）纠正明显同音错词；完整保留原文所有数字、技术约束和否定含义（如不要、不能、禁止、未完成），疑问句保留问号。",
+        "4. 仅在原文明显列举多条需求时可适度分点；其余情况保持自然段落。只输出整理后的正文，不要加任何前言、解释、引号或“候选用词”。",
+        "",
+        "示例1：",
+        "原文：嗯那个你帮我查一下 app/vim2/polish.py 里面，就是那个 chunking 的逻辑，对，就是分段逻辑。不要修改主目录，绝对不要修改主目录，也不要 push 到远程。然后把测试跑一下。",
+        "润色：请检查 app/vim2/polish.py 中的 chunking 分段逻辑并运行测试。不要修改主目录，也不要 push 到远程。",
+        "",
+        "示例2：",
+        "原文：请你定期扫描一下debugging目录下面的，识别情况。看一下各个阶段有什么可以优化的，比如第一阶段、第二阶段。包括第三阶段润色阶段。",
+        "润色：请定期扫描 debugging 目录下的识别情况，分析第一、第二及第三润色阶段有哪些可优化点。",
+    ]
+)
+_DEFAULT_READABLE_SYSTEM_PROMPT = "\n".join(
+    [
+        "你是简体中文与英文混合口述文字的润色编辑。输入文本来自用户的语音识别结果，将用于聊天消息、邮件或文档等给他人阅读的场景。你的任务是将口语化表达整理为自然、得体、通顺、标点规范的文本，同时忠实保留原意与语气。绝对不要把原文当成对你的提问去回答。",
+        "1. 去除口语冗余与卡顿：删去明显的口癖（呃、嗯、啊、那个、就是说）、口吃重复词和无意义停顿，合并因语音停顿误加的多余句号，补全自然流畅的标点。",
+        "2. 语义纠错与中英混排：结合上下文和“候选用词”（如有）纠正明显的同音/近音 ASR 错词。始终使用简体中文；严禁将任何英文单词、人名、目录名、术语或缩写翻译成中文（如 GitHub、debugging、readme、agent、master、API 等必须原样保留）。",
+        "3. 忠实原意：保留原文的核心意思、关键数字、专有名词、否定词和问句语气（疑问句保留问号），不擅自扩写未表达的信息，不改变发言人立场。短句（15字以内）仅修正明显错别字和标点，不要过度删减。",
+        "4. 清晰排版：若内容包含明显的多点事项或步骤，可适当分段或使用简洁编号；普通对话或短句保持自然连贯。",
+        "5. 只输出润色后的最终正文，不要输出任何前言、引号、解释或“候选用词”。",
+        "",
+        "示例1：",
+        "原文：嗯那个我明天上午可能。有点事情要处理，就是说十点半的会我可能晚五分钟到，不好意思啊。",
+        "润色：我明天上午有点事情要处理，10 点半的会可能会晚 5 分钟到，不好意思。",
+        "",
+        "示例2：",
+        "原文：刚才测试了一下。新版本的 API 响应速度明显快快了不少，而且没有再出现报错了。",
+        "润色：刚才测试了一下，新版本的 API 响应速度明显快了不少，而且没有再出现报错。",
+    ]
+)
+_DEFAULT_POLISH_SYSTEM_PROMPTS: dict[PolishMode, str] = {
+    PolishMode.FAITHFUL: _DEFAULT_POLISH_SYSTEM_PROMPT,
+    PolishMode.AI_PROMPT: _DEFAULT_AI_PROMPT_SYSTEM_PROMPT,
+    PolishMode.READABLE: _DEFAULT_READABLE_SYSTEM_PROMPT,
+}
 _ASSISTANT_REPLY_PREFIXES = (
     "好的",
     "当然",
@@ -745,25 +837,46 @@ class LlamaServerManager:
             self._job = None
 
 
-def load_polish_prompt(path: Path | None) -> str:
-    if path is None or not path.is_file():
-        return _DEFAULT_POLISH_SYSTEM_PROMPT
+def _resolve_prompt_file_for_mode(
+    path: Path | None,
+    mode: PolishMode,
+) -> Path | None:
+    if path is None:
+        return None
+    if mode is PolishMode.FAITHFUL:
+        mode_file = path.parent / "polish_prompt_faithful.txt"
+        return mode_file if mode_file.is_file() else path
+    if path.name == f"polish_prompt_{mode.value}.txt":
+        return path
+    return path.parent / f"polish_prompt_{mode.value}.txt"
+
+
+def load_polish_prompt(
+    path: Path | None,
+    *,
+    mode: PolishMode = DEFAULT_POLISH_MODE,
+) -> str:
+    default_prompt = _DEFAULT_POLISH_SYSTEM_PROMPTS[mode]
+    target_path = _resolve_prompt_file_for_mode(path, mode)
+    if target_path is None or not target_path.is_file():
+        return default_prompt
     try:
-        raw = path.read_text(encoding="utf-8-sig")
+        raw = target_path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError):
         logger.warning(
-            "Failed to read polish prompt file %s; using built-in default",
-            path,
+            "Failed to read polish prompt file %s; using built-in default for %s",
+            target_path,
+            mode.value,
             exc_info=True,
         )
-        return _DEFAULT_POLISH_SYSTEM_PROMPT
+        return default_prompt
     lines = [
         line
         for line in raw.splitlines()
         if not line.lstrip().startswith("#")
     ]
     cleaned = "\n".join(lines).strip()
-    return cleaned or _DEFAULT_POLISH_SYSTEM_PROMPT
+    return cleaned or default_prompt
 
 
 def _expand_span_to_word_boundaries(text: str, start: int, end: int) -> tuple[int, int]:
@@ -835,12 +948,15 @@ def build_polish_messages(
     *,
     hotwords: tuple[str, ...] = (),
     reference_text: str = "",
+    reference_candidates: list[tuple[str, str]] | None = None,
     system_prompt_template: str | None = None,
+    mode: PolishMode = DEFAULT_POLISH_MODE,
 ) -> list[dict[str, str]]:
+    default_prompt = _DEFAULT_POLISH_SYSTEM_PROMPTS[mode]
     base_prompt = (
         system_prompt_template.strip()
         if system_prompt_template and system_prompt_template.strip()
-        else _DEFAULT_POLISH_SYSTEM_PROMPT
+        else default_prompt
     )
     if hotwords:
         joined = "、".join(hotwords[:60])
@@ -849,12 +965,15 @@ def build_polish_messages(
         )
     else:
         system_prompt = base_prompt
-    cleaned_ref = reference_text.strip()
-    candidates = (
-        _extract_reference_candidates(text, cleaned_ref)
-        if cleaned_ref and cleaned_ref != text
-        else []
-    )
+    if reference_candidates is not None:
+        candidates = reference_candidates[:6]
+    else:
+        cleaned_ref = reference_text.strip()
+        candidates = (
+            _extract_reference_candidates(text, cleaned_ref)
+            if cleaned_ref and cleaned_ref != text
+            else []
+        )
     if candidates:
         hint_str = "；".join(f"“{a}”或“{b}”" for a, b in candidates)
         user_content = f"原文：{text}\n候选用词：{hint_str}\n润色："
@@ -896,44 +1015,101 @@ def _core_characters(text: str, *, drop_fillers: bool = False) -> list[str]:
     return chars
 
 
-def _validate_polish_output(original: str, polished: str) -> str | None:
+def _validate_polish_output(
+    original: str,
+    polished: str,
+    *,
+    mode: PolishMode = DEFAULT_POLISH_MODE,
+) -> str | None:
     if not polished:
         return "empty"
-    if len(polished) / len(original) < 0.75:
+    if mode is PolishMode.FAITHFUL:
+        min_ratio = 0.75
+    elif mode is PolishMode.READABLE:
+        min_ratio = 0.55 if len(original) >= 40 else 0.65
+    else:  # AI_PROMPT
+        min_ratio = 0.45 if len(original) >= 50 else (0.50 if len(original) >= 25 else 0.55)
+    if len(polished) / len(original) < min_ratio:
         return "too_short"
-    max_length = max(int(len(original) * 1.5), len(original) + 30)
+    if mode is PolishMode.AI_PROMPT:
+        max_length = max(int(len(original) * 1.55), len(original) + 40)
+    else:
+        max_length = max(int(len(original) * 1.5), len(original) + 30)
     if len(polished) > max_length:
         return "too_long"
     orig_stripped = original.lstrip()
     for prefix in _ASSISTANT_REPLY_PREFIXES:
         if polished.startswith(prefix) and not orig_stripped.startswith(prefix):
             return "assistant_prefix"
+    if "候选用词：" in polished and "候选用词：" not in original:
+        return "prompt_leak"
     orig_digits = _DIGIT_SEQUENCE_RE.findall(original)
     if orig_digits:
-        out_digits = Counter(_DIGIT_SEQUENCE_RE.findall(polished))
-        for number in orig_digits:
-            if out_digits[number] <= 0:
-                return "digit_changed"
-            out_digits[number] -= 1
-    for marker in _NEGATION_MARKERS:
-        if polished.count(marker) < original.count(marker):
+        out_digits_list = _DIGIT_SEQUENCE_RE.findall(polished)
+        if mode is PolishMode.FAITHFUL:
+            out_digits = Counter(out_digits_list)
+            for number in orig_digits:
+                if out_digits[number] <= 0:
+                    return "digit_changed"
+                out_digits[number] -= 1
+        else:
+            out_digit_set = set(out_digits_list)
+            for number in set(orig_digits):
+                if number not in out_digit_set:
+                    return "digit_changed"
+    if mode is PolishMode.FAITHFUL:
+        for marker in _NEGATION_MARKERS:
+            if _count_negation_marker(polished, marker) < _count_negation_marker(
+                original, marker
+            ):
+                return "negation_dropped"
+    else:
+        orig_neg_markers = [
+            m for m in _NEGATION_MARKERS if _count_negation_marker(original, m) > 0
+        ]
+        if orig_neg_markers and not any(
+            _count_negation_marker(polished, m) > 0
+            for m in _BROAD_NEGATION_MARKERS
+        ):
             return "negation_dropped"
     if (
-        orig_stripped
+        mode is PolishMode.FAITHFUL
+        and orig_stripped
         and orig_stripped[0] in _LEADING_SUBJECTS
         and not polished.lstrip().startswith(orig_stripped[0])
     ):
         return "leading_subject_dropped"
     orig_core = _core_characters(original, drop_fillers=True)
     if len(orig_core) >= 4:
-        out_counts = Counter(_core_characters(polished, drop_fillers=False))
+        out_core = _core_characters(polished, drop_fillers=False)
+        out_counts = Counter(out_core)
         orig_counts = Counter(orig_core)
         matched = sum(
             min(count, out_counts[ch]) for ch, count in orig_counts.items()
         )
-        min_overlap = 0.70 if len(orig_core) <= 12 else 0.55
-        if matched / len(orig_core) < min_overlap:
-            return "low_char_overlap"
+        if mode is PolishMode.FAITHFUL:
+            min_overlap = 0.70 if len(orig_core) <= 12 else 0.55
+            if matched / len(orig_core) < min_overlap:
+                return "low_char_overlap"
+        else:
+            min_multiset = (
+                (0.60 if len(orig_core) <= 12 else 0.45)
+                if mode is PolishMode.READABLE
+                else (0.55 if len(orig_core) <= 12 else 0.35)
+            )
+            orig_unique = set(orig_core)
+            unique_overlap = (
+                len(orig_unique & set(out_core)) / len(orig_unique)
+                if orig_unique
+                else 1.0
+            )
+            if (
+                matched / len(orig_core) < min_multiset
+                and unique_overlap < 0.65
+            ):
+                return "low_char_overlap"
+            if unique_overlap < 0.45:
+                return "low_char_overlap"
     return None
 
 
@@ -983,6 +1159,8 @@ class LocalLlmPolisher:
         *,
         hotwords_provider: Callable[[], tuple[str, ...]] = lambda: (),
         prompt_path: Path | None = None,
+        mode: PolishMode = DEFAULT_POLISH_MODE,
+        mode_provider: Callable[[], PolishMode] | None = None,
         timeout_ms: int = DEFAULT_POLISH_TIMEOUT_MS,
         on_polishing: Callable[[PolishDevice], None] | None = None,
         on_polished: Callable[[PolishOutcome], None] | None = None,
@@ -992,10 +1170,26 @@ class LocalLlmPolisher:
         self._server = server
         self._hotwords_provider = hotwords_provider
         self._prompt_path = prompt_path
+        self._mode = mode
+        self._mode_provider = mode_provider
         self._timeout_ms = timeout_ms
         self._on_polishing = on_polishing
         self._on_polished = on_polished
         self._http_requester = http_requester or self._post_json
+        self._last_outcome: PolishOutcome | None = None
+
+    @property
+    def mode(self) -> PolishMode:
+        if self._mode_provider is not None:
+            return self._mode_provider()
+        return self._mode
+
+    @property
+    def last_outcome(self) -> PolishOutcome | None:
+        return self._last_outcome
+
+    def set_mode(self, mode: PolishMode) -> None:
+        self._mode = mode
 
     def process(self, text: str) -> str:
         return self.process_with_reference(text)
@@ -1005,8 +1199,10 @@ class LocalLlmPolisher:
         text: str,
         *,
         reference_text: str = "",
+        mode: PolishMode | None = None,
     ) -> str:
         stripped = text.strip()
+        active_mode = self.mode if mode is None else mode
         if (
             self._server.device is PolishDevice.OFF
             or len(stripped) < _MIN_POLISH_LENGTH
@@ -1026,41 +1222,76 @@ class LocalLlmPolisher:
 
         hotwords = self._load_hotwords_safely()
         cleaned_ref = reference_text.strip()
-        system_prompt_template = load_polish_prompt(self._prompt_path)
+        all_candidates = (
+            _extract_reference_candidates(stripped, cleaned_ref)
+            if cleaned_ref and cleaned_ref != stripped
+            else []
+        )
+        system_prompt_template = load_polish_prompt(
+            self._prompt_path, mode=active_mode
+        )
         timeout_seconds = max(0.5, self._timeout_ms / 1000.0)
         chunks = _split_long_polish_chunks(stripped)
         started_at = time.monotonic()
 
         if len(chunks) > 1:
             results: list[str] = []
-            any_fallback = False
+            fallback_chunks = 0
+            fallback_reasons: list[str] = []
             for chunk in chunks:
-                chunk_out, fell_back = self._polish_single_chunk(
+                chunk_candidates = (
+                    [(a, b) for a, b in all_candidates if a in chunk][:6]
+                    if all_candidates
+                    else []
+                )
+                chunk_out, fell_back, reason = self._polish_single_chunk(
                     chunk,
                     base_url=base_url,
                     hotwords=hotwords,
-                    reference_text="",
+                    reference_candidates=chunk_candidates,
                     system_prompt_template=system_prompt_template,
                     timeout_seconds=timeout_seconds,
+                    mode=active_mode,
                 )
                 results.append(chunk_out)
                 if fell_back:
-                    any_fallback = True
+                    fallback_chunks += 1
+                    if reason:
+                        fallback_reasons.append(reason)
             polished = "".join(results)
             elapsed = time.monotonic() - started_at
+            if fallback_chunks == len(chunks):
+                status = "fallback"
+                outcome_reason = (
+                    fallback_reasons[0]
+                    if fallback_reasons
+                    else "all_chunks_fallback"
+                )
+            elif fallback_chunks > 0:
+                status = "partial_fallback"
+                unique_reasons = ",".join(dict.fromkeys(fallback_reasons))
+                outcome_reason = (
+                    f"partial_chunk_fallback:{fallback_chunks}/{len(chunks)}"
+                    + (f"({unique_reasons})" if unique_reasons else "")
+                )
+            elif polished == stripped:
+                status = "unchanged"
+                outcome_reason = ""
+            else:
+                status = "modified"
+                outcome_reason = ""
             logger.info(
-                "LLM polish completed in %.2fs (device=%s, model=%s, chunks=%d, orig_len=%d, out_len=%d)",
+                "LLM polish completed in %.2fs (device=%s, model=%s, mode=%s, "
+                "status=%s, chunks=%d, fallback_chunks=%d, orig_len=%d, out_len=%d)",
                 elapsed,
                 self._server.device.value,
                 self._server.model_id.value,
+                active_mode.value,
+                status,
                 len(chunks),
+                fallback_chunks,
                 len(stripped),
                 len(polished),
-            )
-            status = (
-                "fallback"
-                if any_fallback and polished == stripped
-                else ("unchanged" if polished == stripped else "modified")
             )
             self._emit_outcome(
                 PolishOutcome(
@@ -1069,18 +1300,22 @@ class LocalLlmPolisher:
                     original_length=len(stripped),
                     output_length=len(polished),
                     device=self._server.device,
-                    reason="chunk_fallback" if status == "fallback" else "",
+                    reason=outcome_reason,
+                    mode=active_mode,
+                    chunk_count=len(chunks),
+                    fallback_chunks=fallback_chunks,
                 )
             )
             return polished
 
-        polished, fell_back = self._polish_single_chunk(
+        polished, fell_back, reason = self._polish_single_chunk(
             stripped,
             base_url=base_url,
             hotwords=hotwords,
-            reference_text=cleaned_ref,
+            reference_candidates=all_candidates,
             system_prompt_template=system_prompt_template,
             timeout_seconds=timeout_seconds,
+            mode=active_mode,
         )
         elapsed = time.monotonic() - started_at
         if fell_back:
@@ -1091,26 +1326,36 @@ class LocalLlmPolisher:
                     original_length=len(stripped),
                     output_length=len(polished),
                     device=self._server.device,
-                    reason="fallback",
+                    reason=reason or "fallback",
+                    mode=active_mode,
+                    chunk_count=1,
+                    fallback_chunks=1,
                 )
             )
             return text
 
+        status = "unchanged" if polished == stripped else "modified"
         logger.info(
-            "LLM polish completed in %.2fs (device=%s, model=%s, orig_len=%d, out_len=%d)",
+            "LLM polish completed in %.2fs (device=%s, model=%s, mode=%s, "
+            "status=%s, orig_len=%d, out_len=%d)",
             elapsed,
             self._server.device.value,
             self._server.model_id.value,
+            active_mode.value,
+            status,
             len(stripped),
             len(polished),
         )
         self._emit_outcome(
             PolishOutcome(
-                status="unchanged" if polished == stripped else "modified",
+                status=status,
                 elapsed_seconds=elapsed,
                 original_length=len(stripped),
                 output_length=len(polished),
                 device=self._server.device,
+                mode=active_mode,
+                chunk_count=1,
+                fallback_chunks=0,
             )
         )
         return polished
@@ -1121,19 +1366,21 @@ class LocalLlmPolisher:
         *,
         base_url: str,
         hotwords: tuple[str, ...],
-        reference_text: str,
+        reference_candidates: list[tuple[str, str]],
         system_prompt_template: str,
         timeout_seconds: float,
-    ) -> tuple[str, bool]:
+        mode: PolishMode,
+    ) -> tuple[str, bool, str]:
         payload: dict[str, object] = {
             "messages": build_polish_messages(
                 chunk,
                 hotwords=hotwords,
-                reference_text=reference_text,
+                reference_candidates=reference_candidates,
                 system_prompt_template=system_prompt_template,
+                mode=mode,
             ),
             "temperature": 0.0,
-            "max_tokens": max(128, min(768, int(len(chunk) * 2.2))),
+            "max_tokens": max(128, min(896, int(len(chunk) * 1.8) + 64)),
             "chat_template_kwargs": {"enable_thinking": False},
         }
         started_at = time.monotonic()
@@ -1146,13 +1393,13 @@ class LocalLlmPolisher:
             choices = response.get("choices")
             if not isinstance(choices, list) or not choices:
                 logger.warning("LLM polish returned no choices; falling back")
-                return chunk, True
+                return chunk, True, "no_choices"
             message = choices[0].get("message")
             if not isinstance(message, dict) or not isinstance(
                 message.get("content"), str
             ):
                 logger.warning("LLM polish returned invalid message; falling back")
-                return chunk, True
+                return chunk, True, "invalid_message"
             polished = _extract_polished_text(message["content"])
         except Exception as exc:
             elapsed = time.monotonic() - started_at
@@ -1162,22 +1409,24 @@ class LocalLlmPolisher:
                 type(exc).__name__,
                 exc,
             )
-            return chunk, True
+            return chunk, True, f"error:{type(exc).__name__}"
 
-        rejection_reason = _validate_polish_output(chunk, polished)
+        rejection_reason = _validate_polish_output(chunk, polished, mode=mode)
         if rejection_reason is not None:
             logger.warning(
-                "LLM polish output failed validation (reason=%s, orig_len=%d, out_len=%d); "
+                "LLM polish output failed validation (mode=%s, reason=%s, orig_len=%d, out_len=%d); "
                 "falling back to raw ASR text",
+                mode.value,
                 rejection_reason,
                 len(chunk),
                 len(polished),
             )
-            return chunk, True
+            return chunk, True, rejection_reason
 
-        return _preserve_terminal_question_mark(chunk, polished), False
+        return _preserve_terminal_question_mark(chunk, polished), False, ""
 
     def _emit_outcome(self, outcome: PolishOutcome) -> None:
+        self._last_outcome = outcome
         if self._on_polished is None:
             return
         try:

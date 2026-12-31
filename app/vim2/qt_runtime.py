@@ -335,6 +335,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             paths.hotwords_file
         ).load().entries,
         prompt_path=paths.polish_prompt_file,
+        mode=settings.polish_mode,
         timeout_ms=settings.polish_timeout_ms,
         on_polishing=polish_bridge.polishing_started.emit,
         on_polished=polish_bridge.polishing_finished.emit,
@@ -479,6 +480,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             model_id, check_cuda=False
         ),
         polish_server=polish_server,
+        on_polish_mode_changed=polisher.set_mode,
         enroll_speaker=_enroll_speaker_sample,
         clear_speaker=_clear_speaker_sample,
         speaker_status_provider=lambda: (

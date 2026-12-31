@@ -488,6 +488,8 @@ def test_controller_startup_polish_failure_degrades_to_off_without_blocking_asr(
 
 
 def test_desktop_view_polish_menu_reflects_availability_and_selection() -> None:
+    from vim2.polish import PolishMode
+
     _app = QApplication.instance() or QApplication([])
     view = DesktopView()
     try:
@@ -495,10 +497,44 @@ def test_desktop_view_polish_menu_reflects_availability_and_selection() -> None:
         view.render_state(AppState.READY, ModelId.CPU)
         view.render_polish(PolishDevice.CPU, PolishModelId.QWEN3_1_7B)
 
-        assert view.polish_menu.title() == "文字润色：CPU · Qwen3-1.7B"
+        assert view.polish_menu.title() == "文字润色：CPU · Qwen3-1.7B · 保守润色"
         assert view.polish_cpu_action.isChecked()
+        assert view.polish_mode_faithful_action.isChecked()
         assert not view.polish_gpu_action.isEnabled()
         assert "未检测到 CUDA" in view.polish_gpu_action.text()
+
+        view.render_polish(
+            PolishDevice.CPU,
+            PolishModelId.QWEN3_1_7B,
+            mode=PolishMode.AI_PROMPT,
+        )
+        assert (
+            view.polish_menu.title()
+            == "文字润色：CPU · Qwen3-1.7B · AI 提示词润色"
+        )
+        assert view.polish_mode_ai_prompt_action.isChecked()
+        assert view.polish_mode_ai_prompt_action.text() == "模式：AI 提示词润色"
+
+        view.render_polish(
+            PolishDevice.CPU,
+            PolishModelId.QWEN3_1_7B,
+            mode=PolishMode.READABLE,
+        )
+        assert (
+            view.polish_menu.title()
+            == "文字润色：CPU · Qwen3-1.7B · 流畅润色"
+        )
+        assert view.polish_mode_readable_action.isChecked()
+        assert view.polish_mode_readable_action.text() == "模式：流畅润色"
+
+        mode_texts = [
+            a.text() for a in view.polish_menu.actions() if a.text().startswith("模式：")
+        ]
+        assert mode_texts == [
+            "模式：保守润色（默认）",
+            "模式：流畅润色",
+            "模式：AI 提示词润色",
+        ]
     finally:
         view.overlay.close()
 
@@ -629,3 +665,127 @@ def test_desktop_view_shows_brief_polish_feedback_and_interrupts_on_new_recordin
         assert view._polish_feedback_timer.isActive()
     finally:
         view.overlay.close()
+
+
+def test_load_polish_prompt_hot_reloads_per_mode(tmp_path: Path) -> None:
+    from vim2.polish import PolishMode, load_polish_prompt
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    base_file = config_dir / "polish_prompt.txt"
+    ai_file = config_dir / "polish_prompt_ai_prompt.txt"
+    readable_file = config_dir / "polish_prompt_readable.txt"
+
+    base_file.write_text("# comment\n保守提示词A\n", encoding="utf-8")
+    ai_file.write_text("# comment\nAI提示词B\n", encoding="utf-8")
+    readable_file.write_text("# comment\n可读提示词C\n", encoding="utf-8")
+
+    assert load_polish_prompt(base_file, mode=PolishMode.FAITHFUL) == "保守提示词A"
+    assert load_polish_prompt(base_file, mode=PolishMode.AI_PROMPT) == "AI提示词B"
+    assert load_polish_prompt(base_file, mode=PolishMode.READABLE) == "可读提示词C"
+
+    # Hot reload after editing file
+    ai_file.write_text("AI提示词B2\n", encoding="utf-8")
+    assert load_polish_prompt(base_file, mode=PolishMode.AI_PROMPT) == "AI提示词B2"
+
+
+def test_mode_aware_guardrails_allow_dedup_in_ai_prompt_but_block_corruption() -> None:
+    from vim2.polish import PolishMode, _validate_polish_output
+
+    repeated_neg = (
+        "请帮我检查 app/vim2/polish.py，不要修改主目录，绝对不要修改主目录，也不要 push 到远程。"
+    )
+    deduped = "请检查 app/vim2/polish.py，不要修改主目录，也不要 push 到远程。"
+    # Faithful rejects merged negation count; ai_prompt allows deduplicating repeated negations
+    assert _validate_polish_output(repeated_neg, deduped, mode=PolishMode.FAITHFUL) == "negation_dropped"
+    assert _validate_polish_output(repeated_neg, deduped, mode=PolishMode.AI_PROMPT) is None
+
+    # Dropping ALL negations is still strictly blocked in ai_prompt mode
+    dropped_all = "请检查 app/vim2/polish.py，修改主目录并 push 到远程。"
+    assert _validate_polish_output(repeated_neg, dropped_all, mode=PolishMode.AI_PROMPT) == "negation_dropped"
+
+    # Compound words containing 别 (like 识别/特别) must not trigger false negation_dropped,
+    # and 未 counts as a valid negation preservation when rephrasing 还没有
+    assert _validate_polish_output(
+        "请定期扫描 debugging 目录下面的识别情况，分析各阶段优化点。",
+        "请定期扫描 debugging 目录下的 ASR 结果，分析各阶段优化点。",
+        mode=PolishMode.AI_PROMPT,
+    ) is None
+    assert _validate_polish_output(
+        "标记当前正在进行中的、员工还没有参加的福利活动。",
+        "标记当前进行中且员工未参加的福利活动。",
+        mode=PolishMode.AI_PROMPT,
+    ) is None
+
+    # Repeated digits can be deduplicated in ai_prompt, but changing digits is blocked
+    orig_num = "我需要 3 个模式，对，就是 3 个模式，分别处理不同场景。"
+    assert _validate_polish_output(orig_num, "需要 3 个模式分别处理不同场景。", mode=PolishMode.AI_PROMPT) is None
+    assert _validate_polish_output(orig_num, "需要 4 个模式分别处理不同场景。", mode=PolishMode.AI_PROMPT) == "digit_changed"
+
+    # Assistant reply prefix and leaked reference hints remain blocked in all modes
+    assert _validate_polish_output(orig_num, "好的，我来帮你实现 3 个模式。", mode=PolishMode.AI_PROMPT) == "assistant_prefix"
+    assert _validate_polish_output(orig_num, "需要 3 个模式。候选用词：“模式”或“模版”", mode=PolishMode.READABLE) == "prompt_leak"
+
+
+def test_chunked_polish_preserves_reference_candidates_and_reports_partial_fallback() -> None:
+    from vim2.polish import PolishMode
+
+    server = _FakePolishServer()
+    server.configure(PolishDevice.GPU, PolishModelId.QWEN3_1_7B)
+
+    chunk1 = "第一段在流逝分析的时候经常出现漏字，并且我们要持续观察长文本的分段处理效果。" + ("测试背景说明。" * 45)
+    chunk2 = "第二段请帮我把这次改动做一个 cimmit，并检查一下 api 的日志输出是否正常。" + ("补充验证细节。" * 45)
+    full_raw = chunk1 + chunk2
+    full_ref = full_raw.replace("流逝分析", "流式分析").replace("cimmit", "commit")
+
+    captured_prompts: list[str] = []
+    outcomes: list[PolishOutcome] = []
+
+    def fake_http(url: str, payload: dict[str, object], timeout: float) -> dict[str, object]:
+        del url, timeout
+        user_msg = payload["messages"][1]["content"]  # type: ignore[index]
+        captured_prompts.append(str(user_msg))
+        if len(captured_prompts) == 1:
+            # First chunk succeeds
+            return {"choices": [{"message": {"content": chunk1.replace("流逝分析", "流式分析")}}]}
+        # Second chunk returns an assistant reply -> triggers fallback on chunk 2 only
+        return {"choices": [{"message": {"content": "好的，我来帮你做 commit。"}}]}
+
+    polisher = LocalLlmPolisher(
+        server,
+        mode=PolishMode.FAITHFUL,
+        on_polished=outcomes.append,
+        http_requester=fake_http,
+    )
+    out = polisher.process_with_reference(full_raw, reference_text=full_ref)
+
+    assert len(captured_prompts) == 2
+    assert "候选用词" in captured_prompts[0] and "流式" in captured_prompts[0]
+    assert "候选用词" in captured_prompts[1] and "commit" in captured_prompts[1]
+    assert "流式分析" in out
+    assert "cimmit" in out  # chunk 2 fell back cleanly
+    assert len(outcomes) == 1
+    assert outcomes[0].status == "partial_fallback"
+    assert outcomes[0].chunk_count == 2
+    assert outcomes[0].fallback_chunks == 1
+
+
+def test_controller_set_polish_mode_persists_and_notifies_callback(
+    tmp_path: Path,
+) -> None:
+    from test_controller import _controller
+    from vim2.polish import PolishMode
+
+    controller, _, _, _, _, _ = _controller(tmp_path, [])
+    seen_modes: list[PolishMode] = []
+    controller._on_polish_mode_changed = seen_modes.append  # type: ignore[attr-defined]
+    controller.start()
+
+    controller.set_polish_mode(PolishMode.AI_PROMPT)
+    assert controller.polish_mode is PolishMode.AI_PROMPT
+    assert seen_modes == [PolishMode.AI_PROMPT]
+
+    controller.set_polish_mode(PolishMode.READABLE)
+    assert controller.polish_mode is PolishMode.READABLE
+    assert seen_modes == [PolishMode.AI_PROMPT, PolishMode.READABLE]
+

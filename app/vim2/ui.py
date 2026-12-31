@@ -44,11 +44,15 @@ from PySide6.QtWidgets import (
 from vim2.audio import AudioRecorder, InputDevice
 from vim2.config import PublicPlaceLevel
 from vim2.models import MODEL_SPECS, ModelId
+from vim2.version import BuildInfo, get_build_info
 from vim2.polish import (
     DEFAULT_POLISH_DEVICE,
+    DEFAULT_POLISH_MODE,
     DEFAULT_POLISH_MODEL,
+    POLISH_MODE_DISPLAY_NAMES,
     POLISH_MODEL_SPECS,
     PolishDevice,
+    PolishMode,
     PolishModelId,
     PolishOutcome,
 )
@@ -529,6 +533,7 @@ class DesktopView:
         ) = None
         self._rendered_polish_device = DEFAULT_POLISH_DEVICE
         self._rendered_polish_model = DEFAULT_POLISH_MODEL
+        self._rendered_polish_mode = DEFAULT_POLISH_MODE
         self._rendered_polish_gpu_layers: int | None = None
         self._model_action_group = QActionGroup(self.model_menu)
         self._model_action_group.setExclusive(True)
@@ -561,6 +566,25 @@ class DesktopView:
             action.setCheckable(True)
             self._polish_action_group.addAction(action)
         self.polish_off_action.setChecked(True)
+        self._polish_mode_action_group = QActionGroup(self.polish_menu)
+        self._polish_mode_action_group.setExclusive(True)
+        self.polish_mode_faithful_action = QAction(
+            "模式：保守润色（默认）", self.polish_menu
+        )
+        self.polish_mode_readable_action = QAction(
+            "模式：流畅润色", self.polish_menu
+        )
+        self.polish_mode_ai_prompt_action = QAction(
+            "模式：AI 提示词润色", self.polish_menu
+        )
+        for action in (
+            self.polish_mode_faithful_action,
+            self.polish_mode_readable_action,
+            self.polish_mode_ai_prompt_action,
+        ):
+            action.setCheckable(True)
+            self._polish_mode_action_group.addAction(action)
+        self.polish_mode_faithful_action.setChecked(True)
         self._microphone_action_group = QActionGroup(self.microphone_menu)
         self._microphone_action_group.setExclusive(True)
         self._rendered_public_place_level = PublicPlaceLevel.OFF
@@ -599,7 +623,8 @@ class DesktopView:
         self.debug_mode_action.setEnabled(False)
         self.open_hotwords_action = QAction("打开热词文件")
         self.reload_hotwords_action = QAction("重新加载热词")
-        self.about_action = QAction("关于 VIM2")
+        self._build_info: BuildInfo = get_build_info()
+        self.about_action = QAction(f"关于 VIM2（{self._build_info.menu_label}）")
         self.exit_action = QAction("退出 VIM2")
 
         self.model_menu.addAction(self.cpu_model_action)
@@ -611,6 +636,10 @@ class DesktopView:
         self.polish_menu.addSeparator()
         self.polish_menu.addAction(self.polish_gpu_action)
         self.polish_menu.addAction(self.polish_gpu_4b_action)
+        self.polish_menu.addSeparator()
+        self.polish_menu.addAction(self.polish_mode_faithful_action)
+        self.polish_menu.addAction(self.polish_mode_readable_action)
+        self.polish_menu.addAction(self.polish_mode_ai_prompt_action)
         self.menu.addSeparator()
         self.menu.addMenu(self.public_place_menu)
         self.menu.addSeparator()
@@ -700,6 +729,21 @@ class DesktopView:
                 "set_polish_option",
                 lambda dev, _mid: controller.set_polish_device(dev),
             )(PolishDevice.GPU, PolishModelId.QWEN3_4B)
+        )
+        self.polish_mode_faithful_action.triggered.connect(
+            lambda: getattr(controller, "set_polish_mode", lambda _m: None)(
+                PolishMode.FAITHFUL
+            )
+        )
+        self.polish_mode_ai_prompt_action.triggered.connect(
+            lambda: getattr(controller, "set_polish_mode", lambda _m: None)(
+                PolishMode.AI_PROMPT
+            )
+        )
+        self.polish_mode_readable_action.triggered.connect(
+            lambda: getattr(controller, "set_polish_mode", lambda _m: None)(
+                PolishMode.READABLE
+            )
         )
         self.public_place_off_action.triggered.connect(
             lambda: getattr(
@@ -815,6 +859,7 @@ class DesktopView:
             self._rendered_polish_device,
             self._rendered_polish_model,
             gpu_layers=self._rendered_polish_gpu_layers,
+            mode=self._rendered_polish_mode,
         )
 
     @staticmethod
@@ -834,9 +879,13 @@ class DesktopView:
         model_id: PolishModelId,
         *,
         gpu_layers: int | None = None,
+        mode: PolishMode | None = None,
     ) -> None:
         self._rendered_polish_device = device
         self._rendered_polish_model = model_id
+        if mode is not None:
+            self._rendered_polish_mode = mode
+        active_mode = self._rendered_polish_mode
         self._rendered_polish_gpu_layers = (
             gpu_layers if device is PolishDevice.GPU else None
         )
@@ -862,12 +911,13 @@ class DesktopView:
         has_gpu_runtime = _has_runtime(PolishDevice.GPU)
 
         spec = POLISH_MODEL_SPECS[model_id]
+        mode_label = POLISH_MODE_DISPLAY_NAMES[active_mode]
         if device is PolishDevice.OFF:
             self.polish_menu.setTitle("文字润色：关闭")
         else:
             short_name = spec.display_name.split("（", 1)[0]
             self.polish_menu.setTitle(
-                f"文字润色：{device.value.upper()} · {short_name}"
+                f"文字润色：{device.value.upper()} · {short_name} · {mode_label}"
             )
 
         can_switch = (
@@ -955,6 +1005,21 @@ class DesktopView:
             unavailable_reason=_gpu_reason(has_4b),
             enabled=can_switch,
         )
+        self.polish_mode_faithful_action.setChecked(
+            active_mode is PolishMode.FAITHFUL
+        )
+        self.polish_mode_ai_prompt_action.setChecked(
+            active_mode is PolishMode.AI_PROMPT
+        )
+        self.polish_mode_readable_action.setChecked(
+            active_mode is PolishMode.READABLE
+        )
+        for mode_action in (
+            self.polish_mode_faithful_action,
+            self.polish_mode_ai_prompt_action,
+            self.polish_mode_readable_action,
+        ):
+            mode_action.setEnabled(can_switch)
 
     def show_polish_loading(
         self,
@@ -1038,6 +1103,13 @@ class DesktopView:
             title = f"{device_label} 已校验"
             detail = f"{outcome.elapsed_seconds:.2f}s（原文准确）"
             dot_color = QColor(60, 180, 75)
+        elif outcome.status == "partial_fallback":
+            title = f"{device_label} 部分润色"
+            detail = (
+                f"{outcome.elapsed_seconds:.2f}s"
+                f"（{outcome.fallback_chunks}/{outcome.chunk_count}段保留原文）"
+            )
+            dot_color = QColor(230, 180, 30)
         else:
             title = "已保留原文"
             detail = f"润色未采用（{outcome.elapsed_seconds:.2f}s）"
@@ -1573,7 +1645,5 @@ class DesktopView:
         QMessageBox.information(
             None,
             "关于 VIM2",
-            "VIM2 本地语音输入\n"
-            "本地离线语音识别（CPU / GPU）\n"
-            "音频和识别文本始终保留在本机。",
+            self._build_info.about_text,
         )
