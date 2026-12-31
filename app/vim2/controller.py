@@ -115,8 +115,6 @@ class AppController:
         clear_speaker: Callable[[], None] | None = None,
         speaker_status_provider: Callable[[], tuple[bool, bool]] | None = None,
         clear_debug_recordings: Callable[[], object] | None = None,
-        separation_available_provider: Callable[[], bool] | None = None,
-        separation_reason_provider: Callable[[], str | None] | None = None,
         cancel_speaker_enrollment: Callable[[], None] | None = None,
     ) -> None:
         self._machine = machine
@@ -134,8 +132,6 @@ class AppController:
         self._clear_speaker = clear_speaker
         self._speaker_status_provider = speaker_status_provider
         self._clear_debug_recordings = clear_debug_recordings
-        self._separation_available_provider = separation_available_provider
-        self._separation_reason_provider = separation_reason_provider
         self._cancel_speaker_enrollment = cancel_speaker_enrollment
         self._pending_public_place_level: PublicPlaceLevel | None = None
         self._enrolling_speaker = False
@@ -216,11 +212,6 @@ class AppController:
             return
         self._machine.transition_to(AppState.READY)
         self._render()
-        # Load MossFormer2 BEFORE GPU polish on startup so free-VRAM detection
-        # accounts for MossFormer2 and polish-ready overlay is never overwritten.
-        if self.public_place_level is PublicPlaceLevel.SEPARATION:
-            self._preload_separation_async(startup=True)
-            return
         self._start_startup_polish_if_needed()
 
     def _start_startup_polish_if_needed(self) -> None:
@@ -852,21 +843,7 @@ class AppController:
         ):
             self._render_public_place_mode()
             return
-        if level is PublicPlaceLevel.SEPARATION and (
-            self._separation_available_provider is not None
-            and not self._separation_available_provider()
-        ):
-            reason = (
-                self._separation_reason_provider()
-                if self._separation_reason_provider is not None
-                else None
-            )
-            # Allow explicit user retry after a transient CUDA load failure;
-            # block structural missing requirements (CPU mode / missing model / missing ORT-GPU).
-            if reason != "CUDA 加载失败":
-                self._render_public_place_mode()
-                return
-        if level in (PublicPlaceLevel.VOICEPRINT, PublicPlaceLevel.SEPARATION):
+        if level is PublicPlaceLevel.VOICEPRINT:
             if self._speaker_status_provider is not None:
                 enrolled, available = self._speaker_status_provider()
                 if not available:
@@ -888,25 +865,6 @@ class AppController:
     def _commit_public_place_level(
         self, level: PublicPlaceLevel, *, show_feedback: bool
     ) -> None:
-        set_session_level = getattr(
-            self._session, "set_public_place_level", None
-        )
-        if level is PublicPlaceLevel.SEPARATION and callable(set_session_level):
-            # Do NOT persist or flip settings to SEPARATION until MossFormer2
-            # actually loads on CUDA; keep previous tier if loading fails.
-            preparer = getattr(self._session, "_segment_preparer", None)
-            separator = (
-                getattr(preparer, "_separator", None)
-                if preparer is not None
-                else None
-            )
-            if separator is not None and not getattr(separator, "is_loaded", False):
-                self._render_public_place_mode()
-                self._preload_separation_async(
-                    startup=False, show_feedback=show_feedback
-                )
-                return
-
         self._apply_committed_public_place_level(
             level, persist=True, show_feedback=show_feedback
         )
@@ -918,7 +876,6 @@ class AppController:
         persist: bool,
         show_feedback: bool,
     ) -> None:
-        previous_level = self._settings.public_place_level
         enabled = level is not PublicPlaceLevel.OFF
         self._settings = replace(
             self._settings,
@@ -961,195 +918,13 @@ class AppController:
                 )
                 if callable(show_feedback_fn):
                     show_feedback_fn(enabled)
-        if (
-            previous_level is PublicPlaceLevel.SEPARATION
-            and level is not PublicPlaceLevel.SEPARATION
-            and self.polish_device is PolishDevice.GPU
-            and self._polish_server is not None
-            and self.state is AppState.READY
-            and not self._operation_busy
-        ):
-            self._apply_polish_configuration(
-                self.polish_device,
-                self.polish_model,
-                persist=False,
-                startup=False,
-                force_restart=True,
-            )
-
-    def _preload_separation_async(
-        self, *, startup: bool, show_feedback: bool = True
-    ) -> None:
-        preparer = getattr(self._session, "_segment_preparer", None)
-        load_fn = getattr(preparer, "load_separator", None) if preparer is not None else None
-        if not callable(load_fn):
-            if startup:
-                self._start_startup_polish_if_needed()
-                return
-            self._apply_committed_public_place_level(
-                PublicPlaceLevel.SEPARATION,
-                persist=True,
-                show_feedback=show_feedback,
-            )
-            return
-
-        separator = getattr(preparer, "_separator", None)
-        if separator is not None and getattr(separator, "is_loaded", False):
-            if startup:
-                self._start_startup_polish_if_needed()
-                return
-            self._apply_committed_public_place_level(
-                PublicPlaceLevel.SEPARATION,
-                persist=True,
-                show_feedback=show_feedback,
-            )
-            return
-
-        restart_gpu_polish = (
-            not startup
-            and self._polish_server is not None
-            and self.polish_device is PolishDevice.GPU
-            and self._polish_server.is_running
-        )
-        self._operation_busy = True
-        self._set_view_busy("正在加载强力分离模型")
-        show_loading = getattr(self._view, "show_separation_loading", None)
-        if callable(show_loading):
-            show_loading()
-
-        def _work() -> bool:
-            # Always keep GPU load order: ASR -> MossFormer2 -> GPU polish.
-            if restart_gpu_polish and self._polish_server is not None:
-                self._polish_server.stop()
-            ok, err = load_fn(retry=not startup)
-            if not ok:
-                raise RuntimeError(err)
-            return True
-
-        self._runner.submit(
-            _work,
-            lambda _res: self._on_separation_loaded(
-                startup=startup,
-                show_feedback=show_feedback,
-                restart_gpu_polish=restart_gpu_polish,
-            ),
-            lambda error: self._on_separation_load_error(
-                error,
-                startup=startup,
-                restart_gpu_polish=restart_gpu_polish,
-            ),
-        )
-
-    def _on_separation_loaded(
-        self,
-        *,
-        startup: bool,
-        show_feedback: bool,
-        restart_gpu_polish: bool = False,
-    ) -> None:
-        self._operation_busy = False
-        self._set_view_busy(None)
-        if self._shutting_down or self.state is AppState.EXITING:
-            return
-        self._apply_committed_public_place_level(
-            PublicPlaceLevel.SEPARATION,
-            persist=not startup,
-            show_feedback=(show_feedback and not startup),
-        )
-        if startup and (
-            self._polish_server is not None
-            and self._settings.polish_device is not PolishDevice.OFF
-        ):
-            self._start_startup_polish_if_needed()
-            return
-        if (
-            restart_gpu_polish
-            and self._polish_server is not None
-            and self.polish_device is PolishDevice.GPU
-        ):
-            self._apply_polish_configuration(
-                self.polish_device,
-                self.polish_model,
-                persist=False,
-                startup=False,
-                force_restart=True,
-            )
-            return
-        if startup:
-            show_level_feedback = getattr(
-                self._view, "show_public_place_level_feedback", None
-            )
-            if callable(show_level_feedback):
-                show_level_feedback(PublicPlaceLevel.SEPARATION)
-        self._reload_pending_hotwords()
-
-    def _on_separation_load_error(
-        self,
-        error: Exception,
-        *,
-        startup: bool = False,
-        restart_gpu_polish: bool = False,
-    ) -> None:
-        self._operation_busy = False
-        self._set_view_busy(None)
-        if self._shutting_down or self.state is AppState.EXITING:
-            return
-        self._view.hide_overlay()
-        if startup:
-            self._apply_committed_public_place_level(
-                PublicPlaceLevel.VOICEPRINT,
-                persist=True,
-                show_feedback=False,
-            )
-            self._view.show_warning(
-                f"强力分离模型加载失败（{error}），已自动降级为声纹过滤。"
-            )
-            self._start_startup_polish_if_needed()
-            return
-        self._render_public_place_mode()
-        self._view.show_warning(
-            f"强力分离模型加载失败（{error}），仍保持原模式。"
-        )
-        if (
-            restart_gpu_polish
-            and self._polish_server is not None
-            and self.polish_device is PolishDevice.GPU
-        ):
-            self._apply_polish_configuration(
-                self.polish_device,
-                self.polish_model,
-                persist=False,
-                startup=False,
-                force_restart=True,
-            )
-            return
-        self._reload_pending_hotwords()
 
     def _render_public_place_mode(self) -> None:
         render_level = getattr(
             self._view, "render_public_place_level", None
         )
         if callable(render_level):
-            sep_avail = (
-                self._separation_available_provider()
-                if self._separation_available_provider is not None
-                else False
-            )
-            sep_reason = (
-                self._separation_reason_provider()
-                if self._separation_reason_provider is not None
-                else None
-            )
-            try:
-                render_level(
-                    self.public_place_level,
-                    separation_available=sep_avail,
-                    separation_reason=sep_reason,
-                )
-            except TypeError:
-                render_level(
-                    self.public_place_level, separation_available=sep_avail
-                )
+            render_level(self.public_place_level)
             return
         render_fn = getattr(self._view, "render_public_place_mode", None)
         if render_fn is not None:
@@ -1255,7 +1030,7 @@ class AppController:
         if pending_level is not None:
             self._commit_public_place_level(
                 pending_level,
-                show_feedback=(pending_level is PublicPlaceLevel.SEPARATION),
+                show_feedback=False,
             )
             if self._operation_busy:
                 return
@@ -1301,10 +1076,7 @@ class AppController:
             return
         self._clear_speaker()
         downgraded = False
-        if self.public_place_level in (
-            PublicPlaceLevel.VOICEPRINT,
-            PublicPlaceLevel.SEPARATION,
-        ):
+        if self.public_place_level is PublicPlaceLevel.VOICEPRINT:
             self._commit_public_place_level(
                 PublicPlaceLevel.DENOISE, show_feedback=False
             )

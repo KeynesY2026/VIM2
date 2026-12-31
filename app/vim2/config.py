@@ -43,7 +43,6 @@ class PublicPlaceLevel(StrEnum):
     OFF = "off"
     DENOISE = "denoise"
     VOICEPRINT = "voiceprint"
-    SEPARATION = "separation"
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,20 +163,20 @@ class SettingsRepository:
 
         raw_level = values.get("public_place_level")
         if raw_level is not None:
-            try:
-                public_place_level = PublicPlaceLevel(raw_level)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid public_place_level: {raw_level!r}"
-                ) from exc
+            if raw_level == "separation":
+                # Gracefully migrate removed legacy separation tier to voiceprint.
+                public_place_level = PublicPlaceLevel.VOICEPRINT
+            else:
+                try:
+                    public_place_level = PublicPlaceLevel(raw_level)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid public_place_level: {raw_level!r}"
+                    ) from exc
             public_place_mode = public_place_level is not PublicPlaceLevel.OFF
         else:
             public_place_level = (
-                (
-                    PublicPlaceLevel.SEPARATION
-                    if model is ModelId.GPU
-                    else PublicPlaceLevel.VOICEPRINT
-                )
+                PublicPlaceLevel.VOICEPRINT
                 if public_place_mode
                 else PublicPlaceLevel.OFF
             )

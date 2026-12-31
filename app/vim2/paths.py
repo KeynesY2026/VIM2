@@ -37,10 +37,6 @@ class AppPaths:
         return self.models_dir / "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
     @property
-    def separator_model_path(self) -> Path:
-        return self.models_dir / "mossformer2_ss_16k.onnx"
-
-    @property
     def speaker_profile_file(self) -> Path:
         return Path.home() / ".vim2" / "speaker_profile.json"
 

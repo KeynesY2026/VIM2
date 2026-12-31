@@ -87,11 +87,6 @@ class PreflightChecker:
         if check_cuda and spec.backend is ModelBackend.FUNASR_TWO_PASS_CUDA:
             errors.extend(self._check_cuda())
 
-        if check_runtime and spec.backend is ModelBackend.FUNASR_TWO_PASS_CUDA:
-            warnings.extend(
-                self._check_optional_gpu_separation(check_cuda=check_cuda)
-            )
-
         return PreflightResult(tuple(errors), tuple(warnings))
 
     def model_unavailable_reason(
@@ -147,34 +142,6 @@ class PreflightChecker:
                 return "未检测到 CUDA"
 
         return None
-
-    def _check_optional_gpu_separation(
-        self, *, check_cuda: bool
-    ) -> list[str]:
-        warnings: list[str] = []
-        if self._dependency_finder("onnxruntime") is None:
-            warnings.append(
-                "Optional GPU separation unavailable: onnxruntime-gpu==1.26.0 is not installed."
-            )
-            return warnings
-        if check_cuda:
-            try:
-                import onnxruntime as ort
-
-                if "CUDAExecutionProvider" not in ort.get_available_providers():
-                    warnings.append(
-                        "Optional GPU separation unavailable: onnxruntime lacks CUDAExecutionProvider "
-                        "(install onnxruntime-gpu==1.26.0 for CUDA 12.8)."
-                    )
-            except Exception as exc:
-                warnings.append(
-                    f"Optional GPU separation probe failed: {exc}"
-                )
-        if not self._paths.separator_model_path.is_file():
-            warnings.append(
-                f"Optional GPU separation model missing: {self._paths.separator_model_path}"
-            )
-        return warnings
 
     @staticmethod
     def _check_cuda() -> list[str]:

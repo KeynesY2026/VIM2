@@ -638,11 +638,7 @@ def test_tray_menu_styles_unavailable_items_with_icon_strikethrough_and_reason()
         )
         view.render_state(AppState.READY, model_id=ModelId.CPU)
         view.render_polish(PolishDevice.OFF, PolishModelId.QWEN3_1_7B)
-        view.render_public_place_level(
-            PublicPlaceLevel.OFF,
-            separation_available=False,
-            separation_reason="缺少 onnxruntime-gpu",
-        )
+        view.render_public_place_level(PublicPlaceLevel.OFF)
         view.render_speaker_enrollment(enrolled=False, available=False)
 
         # Available CPU ASR model has clean normal style
@@ -667,7 +663,7 @@ def test_tray_menu_styles_unavailable_items_with_icon_strikethrough_and_reason()
         assert not view.polish_gpu_action.icon().isNull()
         assert "不可用：未检测到 CUDA" in view.polish_gpu_action.text()
 
-        # Missing speaker model and onnxruntime-gpu in public-place menu
+        # Missing speaker model in public-place menu
         assert not view.enroll_speaker_action.isEnabled()
         assert view.enroll_speaker_action.font().strikeOut()
         assert "不可用：缺少声纹模型" in view.enroll_speaker_action.text()
@@ -675,22 +671,6 @@ def test_tray_menu_styles_unavailable_items_with_icon_strikethrough_and_reason()
         assert not view.public_place_voiceprint_action.isEnabled()
         assert view.public_place_voiceprint_action.font().strikeOut()
         assert "不可用：缺少声纹模型" in view.public_place_voiceprint_action.text()
-
-        assert not view.public_place_separation_action.isEnabled()
-        assert view.public_place_separation_action.font().strikeOut()
-        assert "不可用：缺少 onnxruntime-gpu" in view.public_place_separation_action.text()
-
-        # Transient CUDA load failure remains clickable for retry (no strikethrough)
-        view.render_speaker_enrollment(enrolled=True, available=True)
-        view.render_public_place_level(
-            PublicPlaceLevel.VOICEPRINT,
-            separation_available=False,
-            separation_reason="CUDA 加载失败",
-        )
-        assert view.public_place_separation_action.isEnabled()
-        assert not view.public_place_separation_action.font().strikeOut()
-        assert view.public_place_separation_action.icon().isNull()
-        assert "点击重试" in view.public_place_separation_action.text()
     finally:
         view.overlay.close()
 
@@ -880,12 +860,9 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
     assert view.public_place_menu.isEnabled()
 
     view.render_speaker_enrollment(enrolled=False, available=True)
-    view.render_public_place_level(
-        PublicPlaceLevel.VOICEPRINT, separation_available=False
-    )
+    view.render_public_place_level(PublicPlaceLevel.VOICEPRINT)
     assert view.public_place_menu.title() == "公共场所模式：声纹过滤"
     assert view.public_place_voiceprint_action.isChecked()
-    assert not view.public_place_separation_action.isEnabled()
     assert view.tray.toolTip() == "VIM2 · 已就绪 · 公共场所模式（声纹过滤）"
 
     view.overlay.set_recording(preview="测试")
@@ -897,15 +874,7 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
     view.overlay.set_recording(preview="测试")
     assert view.overlay.status_text == "降噪录音"
 
-    view.render_public_place_level(
-        PublicPlaceLevel.SEPARATION, separation_available=True
-    )
-    view.overlay.set_recording(preview="测试")
-    assert view.overlay.status_text == "分离录音"
-
-    view.render_public_place_level(
-        PublicPlaceLevel.VOICEPRINT, separation_available=False
-    )
+    view.render_public_place_level(PublicPlaceLevel.VOICEPRINT)
 
     view.render_state(AppState.RECORDING, ModelId.CPU)
     assert not view.public_place_menu.isEnabled()
@@ -917,11 +886,9 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
     assert "公共场所模式" not in view.tray.toolTip()
 
     view.render_state(AppState.READY, ModelId.GPU)
-    view.render_public_place_level(
-        PublicPlaceLevel.SEPARATION, separation_available=True
-    )
-    assert view.public_place_separation_action.isEnabled()
-    assert view.public_place_separation_action.isChecked()
+    view.render_public_place_level(PublicPlaceLevel.VOICEPRINT)
+    assert view.public_place_voiceprint_action.isEnabled()
+    assert view.public_place_voiceprint_action.isChecked()
     assert view.enroll_speaker_action.text() == "校准声纹"
     assert view.enroll_speaker_action.isEnabled()
     assert not view.clear_speaker_action.isEnabled()
@@ -933,12 +900,12 @@ def test_desktop_view_public_place_mode_action_overlay_and_tooltip() -> None:
 
     # Busy state while READY disables config actions and updates tooltip
     view.set_busy("正在校准声线")
-    assert view.tray.toolTip() == "VIM2 · 正在校准声线 · 公共场所模式（强力分离）"
+    assert view.tray.toolTip() == "VIM2 · 正在校准声线 · 公共场所模式（声纹过滤）"
     assert not view.public_place_menu.isEnabled()
     assert not view.enroll_speaker_action.isEnabled()
     assert not view.debug_mode_action.isEnabled()
     view.set_busy(None)
-    assert view.tray.toolTip() == "VIM2 · 已就绪 · 公共场所模式（强力分离）"
+    assert view.tray.toolTip() == "VIM2 · 已就绪 · 公共场所模式（声纹过滤）"
     assert view.public_place_menu.isEnabled()
 
     # Long CJK preview must trim from the left to pixel width so latest tail is always visible

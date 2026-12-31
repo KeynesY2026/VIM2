@@ -226,7 +226,6 @@ class VoiceOverlay(QWidget):
         PublicPlaceLevel.OFF: "正在录音",
         PublicPlaceLevel.DENOISE: "降噪录音",
         PublicPlaceLevel.VOICEPRINT: "声纹录音",
-        PublicPlaceLevel.SEPARATION: "分离录音",
     }
 
     def set_public_place_level(self, level: PublicPlaceLevel) -> None:
@@ -566,8 +565,6 @@ class DesktopView:
         self._microphone_action_group.setExclusive(True)
         self._rendered_public_place_level = PublicPlaceLevel.OFF
         self._rendered_public_place_mode = False
-        self._rendered_separation_available = False
-        self._rendered_separation_reason: str | None = "仅 GPU 可用"
         self._rendered_debug_mode = False
         self._rendered_speaker_enrolled = False
         self._rendered_speaker_available = False
@@ -577,12 +574,10 @@ class DesktopView:
         self.public_place_off_action = QAction("关闭", self.public_place_menu)
         self.public_place_denoise_action = QAction("仅降噪", self.public_place_menu)
         self.public_place_voiceprint_action = QAction("声纹过滤", self.public_place_menu)
-        self.public_place_separation_action = QAction("强力分离（GPU）", self.public_place_menu)
         for action in (
             self.public_place_off_action,
             self.public_place_denoise_action,
             self.public_place_voiceprint_action,
-            self.public_place_separation_action,
         ):
             action.setCheckable(True)
             action.setEnabled(False)
@@ -595,7 +590,6 @@ class DesktopView:
         self.public_place_menu.addAction(self.public_place_off_action)
         self.public_place_menu.addAction(self.public_place_denoise_action)
         self.public_place_menu.addAction(self.public_place_voiceprint_action)
-        self.public_place_menu.addAction(self.public_place_separation_action)
         self.public_place_menu.addSeparator()
         self.public_place_menu.addAction(self.enroll_speaker_action)
         self.public_place_menu.addAction(self.clear_speaker_action)
@@ -721,11 +715,6 @@ class DesktopView:
             lambda: getattr(
                 controller, "set_public_place_level", lambda _v: None
             )(PublicPlaceLevel.VOICEPRINT)
-        )
-        self.public_place_separation_action.triggered.connect(
-            lambda: getattr(
-                controller, "set_public_place_level", lambda _v: None
-            )(PublicPlaceLevel.SEPARATION)
         )
         self.enroll_speaker_action.triggered.connect(
             lambda: getattr(
@@ -1141,7 +1130,6 @@ class DesktopView:
         PublicPlaceLevel.OFF: "关闭",
         PublicPlaceLevel.DENOISE: "仅降噪",
         PublicPlaceLevel.VOICEPRINT: "声纹过滤",
-        PublicPlaceLevel.SEPARATION: "强力分离",
     }
 
     def _tooltip_for_state(self, state: AppState) -> str:
@@ -1207,37 +1195,12 @@ class DesktopView:
             available=self._rendered_speaker_available,
         )
 
-    def _separation_action_state(
-        self, *, speaker_available: bool
-    ) -> tuple[str, str | None]:
-        if not self._rendered_separation_available:
-            reason = self._rendered_separation_reason or "仅 GPU 可用"
-            if reason == "CUDA 加载失败":
-                if not speaker_available:
-                    return ("强力分离（GPU）", "缺少声纹模型")
-                return ("强力分离（加载失败，点击重试）", None)
-            return ("强力分离（GPU）", reason)
-        if not speaker_available:
-            return ("强力分离（GPU）", "缺少声纹模型")
-        if self._rendered_speaker_enrolled:
-            return ("强力分离（GPU）", None)
-        return ("强力分离（GPU，需先校准）", None)
-
     def render_public_place_level(
         self,
         level: PublicPlaceLevel,
-        *,
-        separation_available: bool | None = None,
-        separation_reason: str | None = None,
     ) -> None:
         self._rendered_public_place_level = level
         self._rendered_public_place_mode = level is not PublicPlaceLevel.OFF
-        if separation_available is not None:
-            self._rendered_separation_available = bool(separation_available)
-        if separation_reason is not None or separation_available is True:
-            self._rendered_separation_reason = (
-                None if self._rendered_separation_available else separation_reason
-            )
         label = self._PUBLIC_PLACE_LABELS[level]
         self.public_place_menu.setTitle(f"公共场所模式：{label}")
         self.public_place_off_action.setChecked(level is PublicPlaceLevel.OFF)
@@ -1246,9 +1209,6 @@ class DesktopView:
         )
         self.public_place_voiceprint_action.setChecked(
             level is PublicPlaceLevel.VOICEPRINT
-        )
-        self.public_place_separation_action.setChecked(
-            level is PublicPlaceLevel.SEPARATION
         )
         self.overlay.set_public_place_level(level)
         self._sync_interactive_controls()
@@ -1263,22 +1223,13 @@ class DesktopView:
             PublicPlaceLevel.VOICEPRINT if enabled else PublicPlaceLevel.OFF
         )
 
-    def show_separation_loading(self) -> None:
-        self._polish_feedback_timer.stop()
-        self._polish_feedback_pending = True
-        self.overlay.set_message(
-            "正在加载强力分离模型",
-            "GPU · MossFormer2",
-        )
-        self.overlay.show_for_window()
-
     def show_public_place_level_feedback(self, level: PublicPlaceLevel) -> None:
         self._polish_feedback_timer.stop()
         self._polish_feedback_pending = True
         if level is PublicPlaceLevel.OFF:
             self.overlay.set_message(
                 "已关闭公共场所模式",
-                "已释放降噪与分离模型",
+                "已释放降噪与声纹模型",
                 dot_color=QColor(60, 180, 75),
             )
         elif level is PublicPlaceLevel.DENOISE:
@@ -1287,16 +1238,10 @@ class DesktopView:
                 "0 显存 · 无需声纹校准",
                 dot_color=QColor(60, 180, 75),
             )
-        elif level is PublicPlaceLevel.VOICEPRINT:
+        else:
             self.overlay.set_message(
                 "已切换：声纹过滤",
                 "0 显存 · 降噪 · 声纹过滤旁人",
-                dot_color=QColor(60, 180, 75),
-            )
-        else:
-            self.overlay.set_message(
-                "已切换：强力分离（GPU）",
-                "双人语音分离 · 声纹选轨",
                 dot_color=QColor(60, 180, 75),
             )
         self.overlay.show_for_window()
@@ -1359,15 +1304,6 @@ class DesktopView:
             self.public_place_voiceprint_action,
             voiceprint_label,
             unavailable_reason=None if available else "缺少声纹模型",
-            enabled=ready_and_idle,
-        )
-        sep_label, sep_reason = self._separation_action_state(
-            speaker_available=available
-        )
-        self._apply_action_availability(
-            self.public_place_separation_action,
-            sep_label,
-            unavailable_reason=sep_reason,
             enabled=ready_and_idle,
         )
 

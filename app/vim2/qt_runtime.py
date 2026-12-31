@@ -38,8 +38,6 @@ from vim2.hotwords import HotwordRepository
 from vim2.models import ModelId
 from vim2.paths import AppPaths
 from vim2.polish import (
-    DEFAULT_VRAM_RESERVE_GB,
-    SEPARATION_VRAM_RESERVE_GB,
     LlamaServerManager,
     LocalLlmPolisher,
     has_llama_cuda_backend,
@@ -298,21 +296,15 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
     polish_bridge.polishing_started.connect(view.show_polishing)
     polish_bridge.polishing_finished.connect(view.show_polish_result)
     initial_level = settings.public_place_level
-    if (
-        initial_level is PublicPlaceLevel.SEPARATION
-        and settings.selected_model is not ModelId.GPU
-    ):
-        initial_level = PublicPlaceLevel.VOICEPRINT
     speaker_guard = SpeakerGuard(
         model_path=paths.speaker_model_path,
         profile_store=SpeakerProfileStore(paths.speaker_profile_file),
         lazy=initial_level in (PublicPlaceLevel.OFF, PublicPlaceLevel.DENOISE),
     )
-    # Startup self-healing: never enter VOICEPRINT or SEPARATION without a valid
-    # enrolled voiceprint; downgrade cleanly to DENOISE and persist.
+    # Startup self-healing: never enter VOICEPRINT without a valid enrolled
+    # voiceprint; downgrade cleanly to DENOISE and persist.
     if (
-        initial_level
-        in (PublicPlaceLevel.VOICEPRINT, PublicPlaceLevel.SEPARATION)
+        initial_level is PublicPlaceLevel.VOICEPRINT
         and not speaker_guard.has_enrolled_profile
     ):
         logging.getLogger(__name__).info(
@@ -336,19 +328,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         denoiser_model_path=paths.denoiser_model_path,
         lazy=initial_level is PublicPlaceLevel.OFF,
     )
-    gpu_separator = None
-    if settings.selected_model is ModelId.GPU:
-        from vim2.mossformer_engine import MossFormerGpuSeparator
-
-        gpu_separator = MossFormerGpuSeparator(paths.separator_model_path)
-    polish_server = LlamaServerManager(
-        paths,
-        reserve_vram_gb_provider=lambda: (
-            SEPARATION_VRAM_RESERVE_GB
-            if gpu_separator is not None and gpu_separator.is_loaded
-            else DEFAULT_VRAM_RESERVE_GB
-        ),
-    )
+    polish_server = LlamaServerManager(paths)
     polisher = LocalLlmPolisher(
         polish_server,
         hotwords_provider=lambda: HotwordRepository(
@@ -359,11 +339,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
         on_polishing=polish_bridge.polishing_started.emit,
         on_polished=polish_bridge.polishing_finished.emit,
     )
-    segment_preparer = PublicPlaceSegmentPreparer(
-        speaker_guard,
-        separator=gpu_separator,
-        separation_enabled=initial_level is PublicPlaceLevel.SEPARATION,
-    )
+    segment_preparer = PublicPlaceSegmentPreparer(speaker_guard)
     if speaker_guard.enrolled_profile is not None:
         audio_processor.calibrate_microphone(
             noise_rms=speaker_guard.enrolled_profile.mic_noise_rms,
@@ -512,8 +488,6 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             clear_debug_recordings(paths.debug_recordings_dir),
             not has_debug_recordings(paths.debug_recordings_dir),
         ),
-        separation_available_provider=lambda: segment_preparer.has_gpu_separator,
-        separation_reason_provider=lambda: segment_preparer.separation_unavailable_reason,
         cancel_speaker_enrollment=_cancel_current_enrollment,
     )
     hotword_editor.changed.connect(controller.hotwords_file_changed)
@@ -537,11 +511,7 @@ def run_qt_application(paths: AppPaths, settings: Settings) -> int:
             resolve_llama_server_executable(paths, dev) is not None
         ),
     )
-    view.render_public_place_level(
-        initial_level,
-        separation_available=segment_preparer.has_gpu_separator,
-        separation_reason=segment_preparer.separation_unavailable_reason,
-    )
+    view.render_public_place_level(initial_level)
     view.render_debug_mode(settings.debug_mode)
 
     try:

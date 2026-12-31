@@ -507,7 +507,6 @@ def test_select_gpu_layers_adapts_to_live_free_vram() -> None:
     from vim2.polish import (
         DEFAULT_VRAM_RESERVE_GB,
         POLISH_MODEL_SPECS,
-        SEPARATION_VRAM_RESERVE_GB,
         PolishModelId,
         _select_gpu_layers,
     )
@@ -516,7 +515,7 @@ def test_select_gpu_layers_adapts_to_live_free_vram() -> None:
     spec_4b = POLISH_MODEL_SPECS[PolishModelId.QWEN3_4B]
     # Plenty of free VRAM -> full GPU (no CPU offload)
     assert _select_gpu_layers(spec_4b, free_vram_gb=8.0) == 99
-    # 4GB GPU after Fun-ASR-Nano (~2.04 GiB physical free, no separation):
+    # 4GB GPU after Fun-ASR-Nano (~2.04 GiB physical free):
     # Qwen3-1.7B fits completely on GPU, Qwen3-4B gets ~22/36 layers.
     assert (
         _select_gpu_layers(
@@ -526,19 +525,12 @@ def test_select_gpu_layers_adapts_to_live_free_vram() -> None:
         )
         == 99
     )
-    layers_4b_no_sep = _select_gpu_layers(
+    layers_4b = _select_gpu_layers(
         spec_4b,
         free_vram_gb=2.04,
         reserve_vram_gb=DEFAULT_VRAM_RESERVE_GB,
     )
-    assert 20 <= layers_4b_no_sep <= 24
-    # With MossFormer2 loaded, reserve_vram_gb leaves room for its activation peak.
-    layers_4b_with_sep = _select_gpu_layers(
-        spec_4b,
-        free_vram_gb=1.80,
-        reserve_vram_gb=SEPARATION_VRAM_RESERVE_GB,
-    )
-    assert 1 <= layers_4b_with_sep < layers_4b_no_sep
+    assert 20 <= layers_4b <= 24
     # Tight free VRAM -> partial hybrid offload
     hybrid_layers = _select_gpu_layers(spec_4b, free_vram_gb=1.1)
     assert 1 <= hybrid_layers < spec_4b.total_layers
@@ -561,85 +553,6 @@ def test_detect_free_gpu_vram_prefers_nvidia_smi_physical_free(
 
     monkeypatch.setattr(polish_mod.subprocess, "run", fake_run)
     assert polish_mod._detect_free_gpu_vram_gb() == pytest.approx(2096 / 1024.0)
-
-
-def test_runtime_separation_toggle_reorders_and_reclaims_gpu_polish_vram(
-    tmp_path: Path,
-) -> None:
-    from test_controller import _controller
-    from vim2.config import PublicPlaceLevel
-
-    controller, _, _, _, _, _ = _controller(tmp_path, [])
-    events: list[str] = []
-
-    class _TrackingSeparator:
-        def __init__(self) -> None:
-            self.is_loaded = False
-
-    class _TrackingPreparer:
-        def __init__(self) -> None:
-            self._separator = _TrackingSeparator()
-
-        def load_separator(self, *, retry: bool = False):
-            del retry
-            events.append("load_separator")
-            self._separator.is_loaded = True
-            return True, ""
-
-    class _TrackingPolishServer(_FakePolishServer):
-        def configure(
-            self,
-            device: PolishDevice,
-            model_id: PolishModelId,
-            *,
-            force_restart: bool = False,
-        ) -> None:
-            events.append(f"polish_configure:{device.value}:restart={force_restart}")
-            super().configure(device, model_id)
-
-        def stop(self) -> None:
-            events.append("polish_stop")
-            super().stop()
-
-    preparer = _TrackingPreparer()
-    controller._session._segment_preparer = preparer  # type: ignore[attr-defined]
-
-    def _set_level(level: PublicPlaceLevel) -> None:
-        events.append(f"session_level:{level.value}")
-        if level is not PublicPlaceLevel.SEPARATION:
-            preparer._separator.is_loaded = False
-
-    controller._session.set_public_place_level = _set_level  # type: ignore[attr-defined]
-    controller._separation_available_provider = lambda: True
-    controller._speaker_status_provider = lambda: (True, True)
-    polish_server = _TrackingPolishServer()
-    controller._polish_server = polish_server
-    controller._settings = Settings(
-        selected_model=ModelId.GPU,
-        polish_device=PolishDevice.GPU,
-        polish_model=PolishModelId.QWEN3_4B,
-        public_place_level=PublicPlaceLevel.VOICEPRINT,
-    )
-
-    controller.start()
-    events.clear()
-
-    # Enabling SEPARATION at runtime must stop GPU polish first, load MossFormer2,
-    # then restart GPU polish on the remaining VRAM.
-    controller.set_public_place_level(PublicPlaceLevel.SEPARATION)
-    assert controller.public_place_level is PublicPlaceLevel.SEPARATION
-    assert events.index("polish_stop") < events.index("load_separator")
-    assert events.index("load_separator") < events.index(
-        "polish_configure:gpu:restart=True"
-    )
-
-    events.clear()
-    # Disabling SEPARATION unloads MossFormer2 and reloads GPU polish to reclaim VRAM.
-    controller.set_public_place_level(PublicPlaceLevel.VOICEPRINT)
-    assert controller.public_place_level is PublicPlaceLevel.VOICEPRINT
-    assert events.index("session_level:voiceprint") < events.index(
-        "polish_configure:gpu:restart=True"
-    )
 
 
 def test_settings_repository_saves_polish_settings_and_migrates_legacy_0_6b(

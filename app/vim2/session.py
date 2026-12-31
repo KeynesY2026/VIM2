@@ -182,7 +182,7 @@ class VoiceSession:
                 else None
             )
         )
-        self._sync_public_place_level_components(eager_separator=False)
+        self._sync_public_place_level_components()
         self._debug_mode = debug_mode
         self._debug_recordings_dir = debug_recordings_dir
         self._processed_buffer = ProcessedAudioBuffer()
@@ -201,10 +201,7 @@ class VoiceSession:
 
     @property
     def _voiceprint_active(self) -> bool:
-        return self._public_place_level in (
-            PublicPlaceLevel.VOICEPRINT,
-            PublicPlaceLevel.SEPARATION,
-        )
+        return self._public_place_level is PublicPlaceLevel.VOICEPRINT
 
     def set_public_place_mode(self, enabled: bool) -> None:
         self.set_public_place_level(
@@ -220,11 +217,9 @@ class VoiceSession:
         if callable(set_mode):
             set_mode(self._public_place_mode)
 
-    def _sync_public_place_level_components(
-        self, *, eager_separator: bool = True
-    ) -> None:
+    def _sync_public_place_level_components(self) -> None:
         level = self._public_place_level
-        # 1. Denoiser (GTCRN): active in DENOISE / VOICEPRINT / SEPARATION; unloaded in OFF
+        # 1. Denoiser (GTCRN): active in DENOISE / VOICEPRINT; unloaded in OFF
         if self._audio_processor is not None:
             if level is PublicPlaceLevel.OFF:
                 unload = getattr(self._audio_processor, "unload", None)
@@ -235,21 +230,12 @@ class VoiceSession:
                 if callable(ensure):
                     ensure()
 
-        # 2. SpeakerGuard + GPU MossFormer2 separator
+        # 2. SpeakerGuard: active in VOICEPRINT; unloaded in OFF / DENOISE
         if self._segment_preparer is not None:
-            set_sep = getattr(
-                self._segment_preparer, "set_separation_enabled", None
-            )
-            if callable(set_sep):
-                set_sep(level is PublicPlaceLevel.SEPARATION)
             if level in (PublicPlaceLevel.OFF, PublicPlaceLevel.DENOISE):
                 self._segment_preparer.unload()
-            elif eager_separator:
-                self._segment_preparer.ensure_loaded()
             else:
-                sg = getattr(self._segment_preparer, "speaker_guard", None)
-                if sg is not None:
-                    sg.ensure_loaded()
+                self._segment_preparer.ensure_loaded()
         elif self._speaker_guard is not None:
             if level in (PublicPlaceLevel.OFF, PublicPlaceLevel.DENOISE):
                 unload_sg = getattr(self._speaker_guard, "unload", None)
@@ -962,58 +948,20 @@ class VoiceSession:
             getattr(self._recorder, "captured_frames", 0),
         )
 
-    def _uses_gpu_pass1_separation(self) -> bool:
-        return (
-            self._public_place_level is PublicPlaceLevel.SEPARATION
-            and self._segment_preparer is not None
-            and bool(getattr(self._segment_preparer, "can_separate_live", False))
-        )
-
     def _step_two_pass_preview(self) -> str:
         end_frame = getattr(self._recorder, "captured_frames", 0)
         if end_frame > self._pass1_cursor and callable(
             getattr(self._recorder, "read_range", None)
         ):
-            # In GPU Public-Place Mode with MossFormer2 available, batch ~1.5s
-            # blocks (~120ms CUDA) so Pass-1 preview & VAD receive clean
-            # separated primary-speaker audio instead of the raw mixture.
-            if self._uses_gpu_pass1_separation():
-                min_block = int(16_000 * 1.5)
-                if end_frame - self._pass1_cursor < min_block:
-                    finalized, pending, active = self._segment_store.render_layers()
-                    return f"{finalized}{pending}{active}"
             delta = self._recorder.read_range(self._pass1_cursor, end_frame)
             try:
                 effective = self._ingest_two_pass_delta(delta)
-                pass1_input = self._prepare_pass1_block(effective)
-                self._consume_two_pass_chunk(
-                    pass1_input,
-                    skip_speaker_gate=(pass1_input is not effective),
-                )
+                self._consume_two_pass_chunk(effective)
             finally:
                 self._recorder.discard(delta)
             self._pass1_cursor = end_frame
         finalized, pending, active = self._segment_store.render_layers()
         return f"{finalized}{pending}{active}"
-
-    def _prepare_pass1_block(self, effective: AudioArtifact) -> AudioArtifact:
-        if not self._uses_gpu_pass1_separation() or self._segment_preparer is None:
-            return effective
-        sep_fn = getattr(
-            self._segment_preparer, "separate_block_for_preview", None
-        )
-        if not callable(sep_fn):
-            return effective
-        result = sep_fn(effective.samples, effective.sample_rate)
-        if result is None:
-            return effective
-        clean_samples, _has_primary = result
-        return AudioArtifact(
-            clean_samples,
-            effective.sample_rate,
-            effective.warnings,
-            start_frame=effective.start_frame,
-        )
 
     def _consume_two_pass_chunk(
         self, delta: AudioArtifact, *, skip_speaker_gate: bool = False
@@ -1522,11 +1470,7 @@ class VoiceSession:
             tail = self._recorder.read_range(self._pass1_cursor, end_frame)
             try:
                 effective_tail = self._ingest_two_pass_delta(tail)
-                pass1_tail = self._prepare_pass1_block(effective_tail)
-                self._consume_two_pass_chunk(
-                    pass1_tail,
-                    skip_speaker_gate=(pass1_tail is not effective_tail),
-                )
+                self._consume_two_pass_chunk(effective_tail)
             finally:
                 self._recorder.discard(tail)
             self._pass1_cursor = end_frame

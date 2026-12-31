@@ -1072,25 +1072,24 @@ def test_controller_enforces_voiceprint_prerequisite_and_downgrades_to_denoise_o
         enroll_speaker=_enroll,
         clear_speaker=_clear,
         speaker_status_provider=lambda: (enrolled_state[0], True),
-        separation_available_provider=lambda: True,
     )
     controller.start()
     assert controller.public_place_level is PublicPlaceLevel.OFF
 
     # 1. Cancelled enrollment keeps previous tier (OFF) with no error balloon
     should_cancel[0] = True
-    controller.set_public_place_level(PublicPlaceLevel.SEPARATION)
+    controller.set_public_place_level(PublicPlaceLevel.VOICEPRINT)
     assert controller.public_place_level is PublicPlaceLevel.OFF
     assert view.errors == []
 
-    # 2. Successful enrollment automatically activates requested SEPARATION tier
+    # 2. Successful enrollment automatically activates requested VOICEPRINT tier
     should_cancel[0] = False
-    controller.set_public_place_level(PublicPlaceLevel.SEPARATION)
+    controller.set_public_place_level(PublicPlaceLevel.VOICEPRINT)
     assert enrolled_state[0] is True
-    assert controller.public_place_level is PublicPlaceLevel.SEPARATION
-    assert saved_levels[-1] is PublicPlaceLevel.SEPARATION
+    assert controller.public_place_level is PublicPlaceLevel.VOICEPRINT
+    assert saved_levels[-1] is PublicPlaceLevel.VOICEPRINT
 
-    # 3. Clearing voiceprint while in SEPARATION downgrades to nearest valid tier: DENOISE
+    # 3. Clearing voiceprint while in VOICEPRINT downgrades to nearest valid tier: DENOISE
     controller.clear_speaker_voice()
     assert enrolled_state[0] is False
     assert controller.public_place_level is PublicPlaceLevel.DENOISE
