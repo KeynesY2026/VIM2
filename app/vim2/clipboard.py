@@ -21,14 +21,19 @@ GHND = 0x0042
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 VK_CONTROL = 0x11
+VK_MENU = 0x12
 VK_V = 0x56
 VK_ESCAPE = 0x1B
+SW_SHOW = 5
+SW_RESTORE = 9
 GUI_INMENUMODE = 0x00000004
 GUI_SYSTEMMENUMODE = 0x00000008
 GUI_POPUPMENUMODE = 0x00000010
 CLIPBOARD_SYNC_DELAY_SECONDS = 0.3
 CLIPBOARD_RETRY_ATTEMPTS = 10
 CLIPBOARD_RETRY_DELAY_SECONDS = 0.02
+FOREGROUND_POLL_TIMEOUT_SECONDS = 0.3
+FOREGROUND_POLL_INTERVAL_SECONDS = 0.02
 
 logger = logging.getLogger(__name__)
 
@@ -132,15 +137,21 @@ class NativeWindowsApi:
             if memory:
                 self._kernel32.GlobalFree(memory)
 
-    def set_foreground_window(self, handle: int) -> bool:
-        if not handle or not self._user32.IsWindow(handle):
+    def _is_iconic(self, handle: int) -> bool:
+        is_iconic = getattr(self._user32, "IsIconic", None)
+        if not callable(is_iconic):
             return False
-        if self._user32.GetForegroundWindow() == handle:
-            return True
+        return bool(is_iconic(handle))
+
+    def _activate_window(
+        self, handle: int, *, use_alt_unlock: bool = False
+    ) -> None:
         foreground = self._user32.GetForegroundWindow()
         target_thread = self._user32.GetWindowThreadProcessId(handle, None)
-        foreground_thread = self._user32.GetWindowThreadProcessId(
-            foreground, None
+        foreground_thread = (
+            self._user32.GetWindowThreadProcessId(foreground, None)
+            if foreground
+            else 0
         )
         current_thread = self._kernel32.GetCurrentThreadId()
         attached_foreground = (
@@ -159,7 +170,15 @@ class NativeWindowsApi:
             )
         )
         try:
-            self._user32.ShowWindow(handle, 5)
+            if use_alt_unlock:
+                self._send_keys(
+                    (
+                        self._key_event(VK_MENU, 0),
+                        self._key_event(VK_MENU, KEYEVENTF_KEYUP),
+                    )
+                )
+            show_cmd = SW_RESTORE if self._is_iconic(handle) else SW_SHOW
+            self._user32.ShowWindow(handle, show_cmd)
             self._user32.BringWindowToTop(handle)
             self._user32.SetForegroundWindow(handle)
         finally:
@@ -171,8 +190,62 @@ class NativeWindowsApi:
                 self._user32.AttachThreadInput(
                     current_thread, foreground_thread, False
                 )
-        time.sleep(0.1)
+
+    def _wait_for_foreground(
+        self, handle: int, timeout_seconds: float
+    ) -> bool:
+        if self._user32.GetForegroundWindow() == handle:
+            return True
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(FOREGROUND_POLL_INTERVAL_SECONDS, remaining))
+            if self._user32.GetForegroundWindow() == handle:
+                return True
         return self._user32.GetForegroundWindow() == handle
+
+    def set_foreground_window(self, handle: int) -> bool:
+        if not handle or not self._user32.IsWindow(handle):
+            foreground_hwnd = self._user32.GetForegroundWindow()
+            logger.warning(
+                "Failed to restore target window focus: target_hwnd=%#x "
+                "foreground_hwnd=%#x is_window=%s is_iconic=%s",
+                handle or 0,
+                foreground_hwnd or 0,
+                False,
+                False,
+            )
+            return False
+        if self._user32.GetForegroundWindow() == handle:
+            if self._is_iconic(handle):
+                self._user32.ShowWindow(handle, SW_RESTORE)
+            return True
+
+        self._activate_window(handle, use_alt_unlock=False)
+        if self._wait_for_foreground(handle, FOREGROUND_POLL_TIMEOUT_SECONDS):
+            return True
+
+        if self._user32.IsWindow(handle):
+            self._activate_window(handle, use_alt_unlock=True)
+            if self._wait_for_foreground(
+                handle, FOREGROUND_POLL_TIMEOUT_SECONDS
+            ):
+                return True
+
+        foreground_hwnd = self._user32.GetForegroundWindow()
+        is_window = bool(self._user32.IsWindow(handle))
+        is_iconic = self._is_iconic(handle) if is_window else False
+        logger.warning(
+            "Failed to restore target window focus: target_hwnd=%#x "
+            "foreground_hwnd=%#x is_window=%s is_iconic=%s",
+            handle,
+            foreground_hwnd or 0,
+            is_window,
+            is_iconic,
+        )
+        return False
 
     def exit_menu_mode(self, handle: int) -> None:
         target_thread = self._user32.GetWindowThreadProcessId(handle, None)

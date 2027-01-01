@@ -1770,3 +1770,142 @@ def test_cancel_finalizing_aborts_polishing_and_prevents_paste(
     assert paster.calls == []
     assert machine.current is AppState.READY
 
+
+def test_paste_error_still_saves_debug_recording_with_error_metadata(
+    tmp_path: Path,
+) -> None:
+    from vim2.clipboard import ClipboardPasteError
+
+    class FailingPaster:
+        def paste(self, text: str, target_window: int) -> None:
+            del text, target_window
+            raise ClipboardPasteError(
+                "Cannot restore the target window; recognized text remains in the clipboard."
+            )
+
+    debug_dir = tmp_path / "debug-recordings"
+    artifact = _artifact(tmp_path)
+    recorder = FakeRecorder(artifact)
+    session = VoiceSession(
+        _ready_machine(),
+        recorder,
+        FakeRecognizer(["需要保留调试录音"]),
+        FailingPaster(),
+        debug_mode=True,
+        debug_recordings_dir=debug_dir,
+    )
+    session.start(target_window=42, model_id=ModelId.GPU)
+
+    with pytest.raises(ClipboardPasteError, match="Cannot restore the target window"):
+        session.stop()
+
+    assert session.state is AppState.READY
+    assert artifact in recorder.discarded
+    wav_files = list(debug_dir.glob("*-raw.wav"))
+    meta_files = list(debug_dir.glob("*-meta.json"))
+    assert len(wav_files) == 1
+    assert len(meta_files) == 1
+    meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
+    assert meta["raw_text"] == "需要保留调试录音"
+    assert meta["final_text"] == "需要保留调试录音"
+    assert "ClipboardPasteError" in meta["error"]
+    assert "Cannot restore the target window" in meta["error"]
+
+
+def test_two_pass_paste_error_saves_debug_recording_and_cleans_up_draft(
+    tmp_path: Path,
+) -> None:
+    from vim2.clipboard import ClipboardPasteError
+
+    class FailingPaster:
+        def paste(self, text: str, target_window: int) -> None:
+            del text, target_window
+            raise ClipboardPasteError(
+                "Cannot restore the target window; recognized text remains in the clipboard."
+            )
+
+    class _FakeTwoPassRecorder:
+        def __init__(self) -> None:
+            self._samples = np.full(16_000, 0.05, dtype=np.float32)
+            self.captured_frames = len(self._samples)
+            self.base_frame = 0
+
+        def start(self) -> None:
+            pass
+
+        def seal(self) -> None:
+            pass
+
+        def read_range(self, start_frame: int, end_frame: int) -> AudioArtifact:
+            return AudioArtifact(
+                self._samples[start_frame:end_frame].copy(),
+                16_000,
+                start_frame=start_frame,
+            )
+
+        def release_before(self, frame_index: int) -> int:
+            del frame_index
+            return 0
+
+        def stop(self) -> AudioArtifact:
+            return AudioArtifact(self._samples.copy(), 16_000, start_frame=0)
+
+        def cancel(self) -> None:
+            pass
+
+        def discard(self, artifact: AudioArtifact) -> None:
+            del artifact
+
+    class _FakeTwoPassRecognizer:
+        supports_live_draft = False
+        supports_two_pass = True
+        preview_engine = None
+
+        def debug_context(self) -> dict[str, object]:
+            return {}
+
+        def transcribe_segment(
+            self, artifact: AudioArtifact, model_id: ModelId, cancel_event=None
+        ) -> str:
+            del artifact, model_id, cancel_event
+            return "两阶段粘贴失败测试"
+
+        def transcribe(
+            self, artifact: AudioArtifact, model_id: ModelId, cancel_event=None
+        ) -> str:
+            return self.transcribe_segment(artifact, model_id, cancel_event=cancel_event)
+
+    debug_dir = tmp_path / "debug-recordings"
+    session = VoiceSession(
+        _ready_machine(),
+        _FakeTwoPassRecorder(),
+        _FakeTwoPassRecognizer(),
+        FailingPaster(),
+        debug_mode=True,
+        debug_recordings_dir=debug_dir,
+    )
+    cleaned_sessions: list[int] = []
+    original_cleanup = session._segment_store.cleanup_draft
+
+    def _spy_cleanup(session_id: int) -> None:
+        cleaned_sessions.append(session_id)
+        original_cleanup(session_id)
+
+    session._segment_store.cleanup_draft = _spy_cleanup  # type: ignore[method-assign]
+    session.start(target_window=99, model_id=ModelId.GPU)
+    session.preview()
+
+    with pytest.raises(ClipboardPasteError, match="Cannot restore the target window"):
+        session.stop()
+
+    assert cleaned_sessions == [session._two_pass_session_id]
+    assert session.state is AppState.READY
+    wav_files = list(debug_dir.glob("*-raw.wav"))
+    meta_files = list(debug_dir.glob("*-meta.json"))
+    assert len(wav_files) == 1
+    assert len(meta_files) == 1
+    meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
+    assert meta["final_text"] == "两阶段粘贴失败测试"
+    assert "ClipboardPasteError" in meta["error"]
+
+

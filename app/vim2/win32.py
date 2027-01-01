@@ -87,6 +87,7 @@ _USER32_SIGNATURES: dict[str, tuple[tuple[Any, ...], Any]] = {
     "SetClipboardData": ((wintypes.UINT, wintypes.HANDLE), wintypes.HANDLE),
     "GetForegroundWindow": ((), wintypes.HWND),
     "IsWindow": ((wintypes.HWND,), wintypes.BOOL),
+    "IsIconic": ((wintypes.HWND,), wintypes.BOOL),
     "ShowWindow": ((wintypes.HWND, ctypes.c_int), wintypes.BOOL),
     "BringWindowToTop": ((wintypes.HWND,), wintypes.BOOL),
     "SetForegroundWindow": ((wintypes.HWND,), wintypes.BOOL),

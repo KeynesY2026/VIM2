@@ -266,3 +266,175 @@ def test_native_clipboard_exhausts_retries_and_cleans_up_every_attempt(
     assert fake_kernel32.allocated == [1, 2, 3]
     assert fake_kernel32.freed == [1, 2, 3]
     assert sleeps == [0.02, 0.02]
+
+
+class _FakeFocusKernel32:
+    def GetCurrentThreadId(self) -> int:
+        return 100
+
+
+class _FakeFocusUser32:
+    def __init__(
+        self,
+        *,
+        valid_windows: set[int],
+        iconic_windows: set[int] | None = None,
+        foreground_hwnd: int = 0x2222,
+        succeed_after_polls: int | None = None,
+        succeed_on_alt_unlock: bool = False,
+    ) -> None:
+        self.valid_windows = set(valid_windows)
+        self.iconic_windows = set(iconic_windows or set())
+        self.foreground_hwnd = foreground_hwnd
+        self.succeed_after_polls = succeed_after_polls
+        self.succeed_on_alt_unlock = succeed_on_alt_unlock
+        self.show_calls: list[tuple[int, int]] = []
+        self.set_foreground_calls: list[int] = []
+        self.sent_vks: list[int] = []
+        self._polls_after_set = 0
+        self._alt_unlocked = False
+
+    def IsWindow(self, handle: int) -> int:
+        return 1 if handle in self.valid_windows else 0
+
+    def IsIconic(self, handle: int) -> int:
+        return 1 if handle in self.iconic_windows else 0
+
+    def GetForegroundWindow(self) -> int:
+        if self.set_foreground_calls and self.succeed_after_polls is not None:
+            if self._polls_after_set >= self.succeed_after_polls:
+                self.foreground_hwnd = self.set_foreground_calls[-1]
+            self._polls_after_set += 1
+        return self.foreground_hwnd
+
+    def GetWindowThreadProcessId(self, handle: int, pid_ptr: object) -> int:
+        del pid_ptr
+        return 200 if handle == 0x2222 else 300
+
+    def AttachThreadInput(self, id_attach: int, id_attach_to: int, attach: bool) -> int:
+        del id_attach, id_attach_to, attach
+        return 1
+
+    def ShowWindow(self, handle: int, cmd: int) -> int:
+        self.show_calls.append((handle, cmd))
+        if cmd == clipboard_module.SW_RESTORE:
+            self.iconic_windows.discard(handle)
+        return 1
+
+    def BringWindowToTop(self, handle: int) -> int:
+        del handle
+        return 1
+
+    def SetForegroundWindow(self, handle: int) -> int:
+        self.set_foreground_calls.append(handle)
+        if self.succeed_on_alt_unlock and self._alt_unlocked:
+            self.foreground_hwnd = handle
+        elif self.succeed_after_polls == 0:
+            self.foreground_hwnd = handle
+        return 1
+
+    def SendInput(self, count: int, events: object, size: int) -> int:
+        del size
+        for i in range(count):
+            vk = events[i].ki.wVk
+            self.sent_vks.append(vk)
+            if vk == clipboard_module.VK_MENU:
+                self._alt_unlocked = True
+        return count
+
+
+def test_set_foreground_window_restores_minimized_window_with_sw_restore(
+    monkeypatch,
+) -> None:
+    fake_user32 = _FakeFocusUser32(
+        valid_windows={0x1111, 0x2222},
+        iconic_windows={0x1111},
+        succeed_after_polls=0,
+    )
+    monkeypatch.setattr(clipboard_module, "user32", lambda: fake_user32)
+    monkeypatch.setattr(clipboard_module, "kernel32", lambda: _FakeFocusKernel32())
+
+    api = NativeWindowsApi()
+    assert api.set_foreground_window(0x1111) is True
+    assert fake_user32.show_calls == [(0x1111, clipboard_module.SW_RESTORE)]
+
+
+def test_set_foreground_window_polls_until_delayed_activation_succeeds(
+    monkeypatch,
+) -> None:
+    fake_user32 = _FakeFocusUser32(
+        valid_windows={0x1111, 0x2222},
+        succeed_after_polls=3,
+    )
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def _fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(clipboard_module, "user32", lambda: fake_user32)
+    monkeypatch.setattr(clipboard_module, "kernel32", lambda: _FakeFocusKernel32())
+    monkeypatch.setattr(clipboard_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(clipboard_module.time, "sleep", _fake_sleep)
+
+    api = NativeWindowsApi()
+    assert api.set_foreground_window(0x1111) is True
+    assert len(fake_user32.set_foreground_calls) == 1
+    assert fake_user32.sent_vks == []
+    assert len(sleeps) >= 1
+
+
+def test_set_foreground_window_retries_with_alt_unlock_when_first_attempt_fails(
+    monkeypatch,
+) -> None:
+    fake_user32 = _FakeFocusUser32(
+        valid_windows={0x1111, 0x2222},
+        succeed_on_alt_unlock=True,
+    )
+    now = [0.0]
+
+    def _fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(clipboard_module, "user32", lambda: fake_user32)
+    monkeypatch.setattr(clipboard_module, "kernel32", lambda: _FakeFocusKernel32())
+    monkeypatch.setattr(clipboard_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(clipboard_module.time, "sleep", _fake_sleep)
+
+    api = NativeWindowsApi()
+    assert api.set_foreground_window(0x1111) is True
+    assert fake_user32.set_foreground_calls == [0x1111, 0x1111]
+    assert clipboard_module.VK_MENU in fake_user32.sent_vks
+
+
+def test_set_foreground_window_logs_diagnostic_warning_on_failure(
+    monkeypatch, caplog
+) -> None:
+    import logging
+
+    fake_user32 = _FakeFocusUser32(
+        valid_windows={0x1111, 0x2222},
+        iconic_windows={0x1111},
+    )
+    # Keep iconic true even after ShowWindow to verify diagnostic logging
+    fake_user32.IsIconic = lambda handle: 1 if handle == 0x1111 else 0  # type: ignore[method-assign]
+    now = [0.0]
+
+    def _fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(clipboard_module, "user32", lambda: fake_user32)
+    monkeypatch.setattr(clipboard_module, "kernel32", lambda: _FakeFocusKernel32())
+    monkeypatch.setattr(clipboard_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(clipboard_module.time, "sleep", _fake_sleep)
+
+    api = NativeWindowsApi()
+    with caplog.at_level(logging.WARNING, logger="vim2.clipboard"):
+        assert api.set_foreground_window(0x1111) is False
+
+    assert "target_hwnd=0x1111" in caplog.text
+    assert "foreground_hwnd=0x2222" in caplog.text
+    assert "is_window=True" in caplog.text
+    assert "is_iconic=True" in caplog.text
+

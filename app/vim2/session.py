@@ -772,6 +772,9 @@ class VoiceSession:
         if self._pending_audio is None or self._target_window is None:
             raise RuntimeError("Recognition session data is incomplete")
         artifact = self._pending_audio
+        formatted_text = ""
+        error_text: str | None = None
+        should_save_debug = False
         try:
             if self._shutting_down:
                 return ""
@@ -789,16 +792,38 @@ class VoiceSession:
                 formatted_text = self._text_postprocessor.process(text)
             if self._final_cancel.is_set():
                 raise TranscriptionCancelled("Finalizing cancelled")
-            if formatted_text and not self._shutting_down:
-                self._paster.paste(formatted_text, self._target_window)
-            self._maybe_save_debug_recording(
-                artifact=artifact,
-                raw_text=text,
-                reference_text=reference_text,
-                final_text=formatted_text,
+            should_save_debug = (
+                not self._shutting_down and not self._final_cancel.is_set()
             )
+            if formatted_text and not self._shutting_down:
+                try:
+                    self._paster.paste(formatted_text, self._target_window)
+                except Exception as exc:
+                    error_text = f"{type(exc).__name__}: {exc}"
+                    raise
             return formatted_text
+        except TranscriptionCancelled:
+            should_save_debug = False
+            raise
+        except Exception as exc:
+            if error_text is None:
+                error_text = f"{type(exc).__name__}: {exc}"
+            if not self._shutting_down and not self._final_cancel.is_set():
+                should_save_debug = True
+            raise
         finally:
+            if (
+                should_save_debug
+                and not self._shutting_down
+                and not self._final_cancel.is_set()
+            ):
+                self._maybe_save_debug_recording(
+                    artifact=artifact,
+                    raw_text=text,
+                    reference_text=reference_text,
+                    final_text=formatted_text,
+                    error=error_text,
+                )
             self._recorder.discard(artifact)
             self._pending_audio = None
             self._failure_details = None
@@ -814,6 +839,7 @@ class VoiceSession:
         raw_text: str,
         reference_text: str,
         final_text: str,
+        error: str | None = None,
     ) -> None:
         if (
             not self._debug_mode
@@ -875,6 +901,7 @@ class VoiceSession:
                     "raw_text": raw_text,
                     "reference_text": reference_text,
                     "final_text": final_text,
+                    "error": error,
                 },
             )
             logging.getLogger(__name__).info(
@@ -1712,13 +1739,14 @@ class VoiceSession:
             )
         self._processed_buffer.reset()
         self._pending_audio = artifact
-        result = self._complete(
-            text,
-            manage_state=manage_state,
-            reference_text=reference_text,
-        )
-        self._segment_store.cleanup_draft(self._two_pass_session_id)
-        return result
+        try:
+            return self._complete(
+                text,
+                manage_state=manage_state,
+                reference_text=reference_text,
+            )
+        finally:
+            self._segment_store.cleanup_draft(self._two_pass_session_id)
 
     def _retry_two_pass(self, *, manage_state: bool) -> str:
         if self._pending_audio is None:
@@ -1781,9 +1809,10 @@ class VoiceSession:
 
         self._two_pass_retry_pending = False
         full_text = self._segment_store.finalized_text()
-        result = self._complete(full_text, manage_state=manage_state)
-        self._segment_store.cleanup_draft(self._two_pass_session_id)
-        return result
+        try:
+            return self._complete(full_text, manage_state=manage_state)
+        finally:
+            self._segment_store.cleanup_draft(self._two_pass_session_id)
 
     def _cancel_two_pass_pipeline(self) -> None:
         self._two_pass_cancel.set()
